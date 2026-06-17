@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-quant-system"
+version = "0.1.0"
+description = "Event-driven cryptocurrency quantitative investment system."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "ccxt>=4.0.0",
+  "pandas>=2.0.0",
+  "numpy>=1.24.0",
+  "scipy>=1.10.0",
+  "pydantic>=2.0.0",
+  "PyYAML>=6.0.0",
+  "loguru>=0.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.23.0",
+  "hypothesis>=6.0.0",
+  "mypy>=1.8.0",
+  "ruff>=0.4.0",
+]
+monitoring = [
+  "fastapi>=0.110.0",
+  "uvicorn>=0.27.0",
+  "prometheus-client>=0.20.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["crypto_quant*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+warn_return_any = true
+warn_unreachable = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+

@@ -1,0 +1,42 @@
+{
+  "runtime": {
+    "mode": "backtest",
+    "dry_run": true,
+    "latency_ms": 50
+  },
+  "data": {
+    "gateway": "local",
+    "csv_path": "datasets/btc_usdt_1h.csv",
+    "symbol": "BTC/USDT",
+    "interval": "1h",
+    "exchange": "LOCAL"
+  },
+  "strategy": {
+    "name": "donchian_momentum",
+    "parameters": {
+      "symbol": "BTC/USDT",
+      "window": 20,
+      "target_notional": "10000",
+      "strength": "1"
+    }
+  },
+  "portfolio": {
+    "starting_cash": "100000",
+    "quote_currency": "USDT"
+  },
+  "risk": {
+    "max_position_abs": "50000",
+    "max_position_nav_pct": "0.40",
+    "max_daily_drawdown_pct": "0.05",
+    "max_total_drawdown_pct": "0.12",
+    "max_correlation": "0.85",
+    "order_limit_per_minute": 10
+  },
+  "execution": {
+    "slippage_bps": "2",
+    "maker_fee_bps": "1",
+    "taker_fee_bps": "4",
+    "latency_ms": 50
+  }
+}
+
