@@ -1,8 +1,11 @@
 # Risk-Only Portfolio Assets Design
 
-**Date:** 2026-07-14  
-**Status:** Approved design, pending implementation plan  
+**Date:** 2026-07-14
+**Status:** Approved design; implementation plan ready
 **Rule version target:** `advisor-v1.1`
+
+**Implementation plan:**
+`docs/superpowers/plans/2026-07-14-risk-only-portfolio-assets.md`
 
 ## 1. Objective
 
