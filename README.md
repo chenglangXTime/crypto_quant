@@ -93,6 +93,32 @@ The core execution and risk tests are designed for deterministic behavior. The
 current workspace may not have pytest or all optional dependencies installed; the
 package itself declares them in `pyproject.toml`.
 
+## Read-Only Investment Advisor
+
+> **READ-ONLY BOUNDARY:** this advisor reads public BTC/USDT and ETH/USDT spot
+> data only. It never accepts exchange API keys, signs requests, places or
+> cancels orders, withdraws funds, or uses leverage. Positions and USDT cash are
+> entered manually and stored locally. Every output is decision support for a
+> human to review, not an executable trade instruction.
+
+Do not use `main_trader.py`, any live-order command, or private exchange
+credentials as part of the advisor workflow. The older trading workbench above
+is a separate subsystem and is not imported by `crypto_quant/advisor/` or
+`main_agent.py`.
+
+```bash
+.venv/bin/python main_agent.py cash 100000
+.venv/bin/python main_agent.py position add BTC/USDT 0.25 60000
+.venv/bin/python main_agent.py position list
+.venv/bin/python main_agent.py check BTC/USDT
+.venv/bin/python main_agent.py brief --format markdown --output state/latest-brief.md
+.venv/bin/python main_agent.py brief --format json --output state/latest-brief.json
+```
+
+Each successful daily brief appends one versioned audit event to
+`state/advisor-runs.jsonl`. Markdown and JSON reports include the analysis run
+ID and rule version so the final advice can be matched to its input summary.
+
 ## Live Mode
 
 ```bash
