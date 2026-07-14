@@ -45,6 +45,10 @@ class AlertSnapshot:
     overall_risk_level: str
     circuit_breaker_status: str
     cooldown_status: str
+    portfolio_valuation_status: str
+    portfolio_issue_symbols: tuple[str, ...]
+    total_crypto_limit_exceeded: bool
+    strategy_limit_symbols: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +107,16 @@ def snapshot_from_brief(brief: DailyBrief) -> AlertSnapshot:
         overall_risk_level=brief.risk_section.overall_risk_level,
         circuit_breaker_status=brief.risk_section.circuit_breaker_status,
         cooldown_status=brief.risk_section.cooldown_status,
+        portfolio_valuation_status=brief.portfolio_section.valuation_status,
+        portfolio_issue_symbols=tuple(
+            sorted(brief.portfolio_section.portfolio_issue_symbols)
+        ),
+        total_crypto_limit_exceeded=(
+            brief.portfolio_section.total_crypto_limit_exceeded
+        ),
+        strategy_limit_symbols=tuple(
+            sorted(brief.portfolio_section.strategy_limit_symbols)
+        ),
     )
 
 
@@ -222,6 +236,50 @@ def detect_alerts(
                 new_value=current.cooldown_status,
             )
         )
+    if (
+        previous.portfolio_valuation_status == "available"
+        and current.portfolio_valuation_status != "available"
+    ):
+        issues = ",".join(current.portfolio_issue_symbols) or "portfolio"
+        events.append(
+            _event(
+                current,
+                kind="portfolio_data_degraded",
+                symbol=None,
+                old_value=previous.portfolio_valuation_status,
+                new_value=current.portfolio_valuation_status,
+                reason_code=f"portfolio_data_degraded:{issues}",
+                reason=f"组合估值数据恶化：{issues}",
+            )
+        )
+    if (
+        not previous.total_crypto_limit_exceeded
+        and current.total_crypto_limit_exceeded
+    ):
+        events.append(
+            _event(
+                current,
+                kind="total_crypto_limit_crossed",
+                symbol=None,
+                old_value="within_limit",
+                new_value="exceeded",
+                reason="非 USDT 总仓位超过配置上限",
+            )
+        )
+    newly_exceeded = sorted(
+        set(current.strategy_limit_symbols) - set(previous.strategy_limit_symbols)
+    )
+    for symbol in newly_exceeded:
+        events.append(
+            _event(
+                current,
+                kind="strategy_limit_crossed",
+                symbol=symbol,
+                old_value="within_limit",
+                new_value="exceeded",
+                reason="策略币种仓位超过配置上限",
+            )
+        )
     return events
 
 
@@ -251,21 +309,60 @@ class AlertStateStore:
             return None
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise TypeError("alert state root must be an object")
+            version = raw.get("version", 1)
+            if version not in {1, 2}:
+                raise ValueError("unsupported alert state version")
             snapshot_raw = raw["snapshot"]
+            if not isinstance(snapshot_raw, dict):
+                raise TypeError("alert snapshot must be an object")
+            if version == 2:
+                required = {
+                    "portfolio_valuation_status",
+                    "portfolio_issue_symbols",
+                    "total_crypto_limit_exceeded",
+                    "strategy_limit_symbols",
+                }
+                if not required <= snapshot_raw.keys():
+                    raise KeyError("version-2 portfolio alert fields are required")
+            portfolio_issues = snapshot_raw.get("portfolio_issue_symbols", [])
+            strategy_limits = snapshot_raw.get("strategy_limit_symbols", [])
+            total_limit = snapshot_raw.get("total_crypto_limit_exceeded", False)
+            if (
+                not isinstance(portfolio_issues, list)
+                or not all(isinstance(item, str) for item in portfolio_issues)
+                or not isinstance(strategy_limits, list)
+                or not all(isinstance(item, str) for item in strategy_limits)
+                or not isinstance(total_limit, bool)
+            ):
+                raise TypeError("portfolio alert fields are malformed")
+            timestamp = datetime.fromisoformat(snapshot_raw["timestamp"])
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError("alert timestamp must be timezone-aware")
             snapshot = AlertSnapshot(
                 analysis_run_id=str(snapshot_raw["analysis_run_id"]),
                 rule_version=str(snapshot_raw["rule_version"]),
-                timestamp=datetime.fromisoformat(snapshot_raw["timestamp"]),
+                timestamp=timestamp,
                 symbols=tuple(
                     SymbolAlertSnapshot(**item) for item in snapshot_raw["symbols"]
                 ),
                 overall_risk_level=str(snapshot_raw["overall_risk_level"]),
                 circuit_breaker_status=str(snapshot_raw["circuit_breaker_status"]),
                 cooldown_status=str(snapshot_raw["cooldown_status"]),
+                portfolio_valuation_status=str(
+                    snapshot_raw.get("portfolio_valuation_status", "available")
+                ),
+                portfolio_issue_symbols=tuple(portfolio_issues),
+                total_crypto_limit_exceeded=total_limit,
+                strategy_limit_symbols=tuple(strategy_limits),
             )
+            sent_at_raw = raw.get("sent_at", {})
+            if not isinstance(sent_at_raw, dict):
+                raise TypeError("alert sent_at must be an object")
             sent_at = {
                 str(key): datetime.fromisoformat(value)
-                for key, value in raw.get("sent_at", {}).items()
+                for key, value in sent_at_raw.items()
             }
             return AlertState(snapshot=snapshot, sent_at=sent_at)
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
@@ -274,7 +371,7 @@ class AlertStateStore:
     def save(self, state: AlertState) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
-            "version": 1,
+            "version": 2,
             "snapshot": {
                 **asdict(state.snapshot),
                 "timestamp": state.snapshot.timestamp.isoformat(),

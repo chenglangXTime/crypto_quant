@@ -16,6 +16,85 @@ from crypto_quant.advisor.portfolio_tracker import (
 )
 
 
+def tracker_with_personal_symbols(tmp_path: Path) -> PortfolioTracker:
+    return PortfolioTracker(
+        tmp_path / "portfolio.json",
+        allowed_symbols=frozenset(
+            {"BTC/USDT", "ETH/USDT", "HYPE/USDT", "AAVE/USDT"}
+        ),
+        timezone_name="Asia/Shanghai",
+    )
+
+
+def test_manual_positions_require_configured_whitelist(tmp_path: Path) -> None:
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+
+    with pytest.raises(ValueError, match="configured portfolio symbol"):
+        tracker.add_position("UNKNOWN/USDT", Decimal("1"), Decimal("1"))
+
+
+def test_profile_is_retrospective_and_does_not_seed_drawdown(tmp_path: Path) -> None:
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.set_profile(
+        lifetime_invested=Decimal("80000"),
+        lifetime_peak=Decimal("200000"),
+    )
+
+    assert tracker.profile.lifetime_invested == Decimal("80000")
+    assert tracker.profile.lifetime_peak == Decimal("200000")
+    assert tracker.max_drawdown() == (Decimal("0"), 0)
+
+
+def test_daily_drawdown_uses_asia_shanghai_calendar_day(tmp_path: Path) -> None:
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.set_cash(Decimal("100"))
+    tracker.record_snapshot({}, datetime(2026, 7, 13, 16, 30, tzinfo=timezone.utc))
+
+    assert tracker.daily_drawdown(
+        Decimal("90"),
+        datetime(2026, 7, 14, 1, 0, tzinfo=timezone.utc),
+    ) == Decimal("0.1")
+
+
+def test_position_values_include_cost_and_role(tmp_path: Path) -> None:
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.set_cash(Decimal("9000"))
+    tracker.add_position("BTC/USDT", Decimal("0.1"), Decimal("79000"))
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+
+    values = tracker.position_values(
+        {"BTC/USDT": Decimal("70000"), "HYPE/USDT": Decimal("63.6")},
+        strategy_symbols=frozenset({"BTC/USDT", "ETH/USDT"}),
+    )
+
+    by_symbol = {item.symbol: item for item in values}
+    assert by_symbol["BTC/USDT"].market_value == Decimal("7000")
+    assert by_symbol["BTC/USDT"].unrealized_pnl == Decimal("-900")
+    assert by_symbol["HYPE/USDT"].cost_basis == Decimal("1400")
+    assert by_symbol["HYPE/USDT"].role == "valuation_only"
+
+
+def test_partial_position_values_never_publish_partial_percentages(
+    tmp_path: Path,
+) -> None:
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.set_cash(Decimal("9000"))
+    tracker.add_position("BTC/USDT", Decimal("0.1"), Decimal("79000"))
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+
+    values = tracker.position_values(
+        {"BTC/USDT": Decimal("70000")},
+        strategy_symbols=frozenset({"BTC/USDT", "ETH/USDT"}),
+    )
+
+    by_symbol = {item.symbol: item for item in values}
+    assert by_symbol["BTC/USDT"].market_value == Decimal("7000")
+    assert by_symbol["BTC/USDT"].position_pct is None
+    assert by_symbol["HYPE/USDT"].market_value is None
+    assert by_symbol["HYPE/USDT"].position_pct is None
+
+
 def test_position_pct_uses_current_price(tmp_path: Path) -> None:
     tracker = PortfolioTracker(tmp_path / "portfolio.json")
     tracker.set_cash(Decimal("50000"))
@@ -264,3 +343,43 @@ def test_state_save_atomically_replaces_destination(
     assert replacements == [(temporary, state)]
     assert state.exists()
     assert not temporary.exists()
+
+
+def test_saved_state_is_version_two_and_profile_round_trips(tmp_path: Path) -> None:
+    state = tmp_path / "portfolio.json"
+    tracker = tracker_with_personal_symbols(tmp_path)
+    tracker.set_profile(Decimal("80000"), Decimal("200000"))
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+
+    payload = json.loads(state.read_text(encoding="utf-8"))
+    restored = PortfolioTracker(
+        state,
+        allowed_symbols=tracker.allowed_symbols,
+        timezone_name="Asia/Shanghai",
+    )
+
+    assert payload["version"] == 2
+    assert payload["profile"] == {
+        "lifetime_invested": "80000",
+        "lifetime_peak": "200000",
+    }
+    assert restored.profile == tracker.profile
+
+
+def test_unknown_state_version_is_rejected_without_overwrite(tmp_path: Path) -> None:
+    state = tmp_path / "portfolio.json"
+    original = json.dumps(
+        {
+            "version": 99,
+            "cash": "0",
+            "quote_currency": "USDT",
+            "positions": {},
+            "history": [],
+        }
+    )
+    state.write_text(original, encoding="utf-8")
+
+    with pytest.raises(PortfolioStateError, match="Unable to load portfolio state"):
+        PortfolioTracker(state)
+
+    assert state.read_text(encoding="utf-8") == original

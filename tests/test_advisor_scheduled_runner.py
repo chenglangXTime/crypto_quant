@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from crypto_quant.advisor.alerting import AlertState, AlertStateStore, snapshot_from_brief
+from crypto_quant.advisor.alerting import (
+    AlertState,
+    AlertStateStore,
+    detect_alerts,
+    snapshot_from_brief,
+)
 from crypto_quant.advisor.audit import AuditWriter
 from crypto_quant.advisor.notification import NotificationResult
 from crypto_quant.advisor.scheduled_runner import (
@@ -17,7 +22,13 @@ from crypto_quant.advisor.scheduled_runner import (
 NOW = datetime(2026, 7, 14, tzinfo=timezone.utc)
 
 
-def _brief(*, run_id: str, action: str = "观望") -> SimpleNamespace:
+def _brief(
+    *,
+    run_id: str,
+    action: str = "观望",
+    portfolio_status: str = "available",
+    portfolio_issues: tuple[str, ...] = (),
+) -> SimpleNamespace:
     return SimpleNamespace(
         analysis_run_id=run_id,
         rule_version="advisor-v1",
@@ -37,6 +48,12 @@ def _brief(*, run_id: str, action: str = "观望") -> SimpleNamespace:
             overall_risk_level="低风险",
             circuit_breaker_status="正常",
             cooldown_status="未激活",
+        ),
+        portfolio_section=SimpleNamespace(
+            valuation_status=portfolio_status,
+            portfolio_issue_symbols=portfolio_issues,
+            total_crypto_limit_exceeded=False,
+            strategy_limit_symbols=(),
         ),
     )
 
@@ -196,3 +213,36 @@ async def test_notification_audit_contains_metadata_but_not_payload(
 
 def test_event_check_hours_exclude_daily_hour_to_avoid_duplicate_batch() -> None:
     assert event_check_hours(interval_hours=4, daily_hour=8) == (0, 4, 12, 16, 20)
+
+
+@pytest.mark.asyncio
+async def test_portfolio_degradation_event_is_deduplicated_and_audit_is_safe(
+    tmp_path: Path,
+) -> None:
+    state_store = AlertStateStore(tmp_path / "alert-state.json")
+    prior = snapshot_from_brief(_brief(run_id="run-1"))
+    degraded = snapshot_from_brief(
+        _brief(
+            run_id="run-preview",
+            portfolio_status="unavailable",
+            portfolio_issues=("HYPE/USDT",),
+        )
+    )
+    event = detect_alerts(prior, degraded)[0]
+    state_store.save(AlertState(snapshot=prior, sent_at={event.event_key: NOW}))
+    agent = FakeAgent(
+        _brief(
+            run_id="run-2",
+            portfolio_status="unavailable",
+            portfolio_issues=("HYPE/USDT",),
+        )
+    )
+    sink = FakeSink(NotificationResult(channel="serverchan", status="sent"))
+    runner = _runner(tmp_path, agent, sink)
+
+    result = await runner.run("event", now=NOW)
+
+    assert result.alert_count == 0
+    assert sink.messages == []
+    audit_path = tmp_path / "notification-audit.jsonl"
+    assert not audit_path.exists()

@@ -54,7 +54,25 @@ class SymbolBrief:
     valid_until: datetime
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class PortfolioPositionBrief:
+    """Valuation-only position information without advice fields."""
+
+    symbol: str
+    role: str
+    quantity: Decimal
+    avg_entry_price: Decimal
+    current_price: Decimal | None
+    market_value: Decimal | None
+    cost_basis: Decimal
+    unrealized_pnl: Decimal | None
+    position_pct: Decimal | None
+    quote_quality: str
+    quote_sources: tuple[str, ...]
+    quote_timestamp: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class PortfolioBrief:
     """Portfolio-level brief information."""
 
@@ -67,6 +85,12 @@ class PortfolioBrief:
     daily_drawdown_pct: Decimal
     days_since_high: int
     position_count: int
+    strategy_ratio: Decimal = Decimal("0")
+    valuation_only_ratio: Decimal = Decimal("0")
+    positions: tuple[PortfolioPositionBrief, ...] = ()
+    portfolio_issue_symbols: tuple[str, ...] = ()
+    total_crypto_limit_exceeded: bool = False
+    strategy_limit_symbols: tuple[str, ...] = ()
     valuation_status: str = "available"
     snapshot_recorded: bool = True
 
@@ -422,13 +446,66 @@ class DailyBriefGenerator:
             lines.append(f"- **总资产**: {p.total_nav:.2f} USDT")
             lines.append(f"- **现金比例**: {p.cash_ratio:.1%}")
             lines.append(f"- **加密仓位**: {p.crypto_ratio:.1%}")
+            lines.append(f"- **策略币仓位**: {p.strategy_ratio:.1%}")
+            lines.append(f"- **仅估值仓位**: {p.valuation_only_ratio:.1%}")
             lines.append(f"- **未实现盈亏**: {p.total_unrealized_pnl:.2f} USDT")
         else:
             lines.append("- **组合估值**: unavailable（缺少可信持仓价格）")
+            if p.portfolio_issue_symbols:
+                lines.append(
+                    "- **异常估值币种**: " + ", ".join(p.portfolio_issue_symbols)
+                )
         lines.append(f"- **已实现盈亏**: {p.total_realized_pnl:.2f} USDT")
         lines.append(f"- **最大回撤**: {p.max_drawdown_pct:.2%} (持续{p.days_since_high}天)")
         lines.append(f"- **日回撤**: {p.daily_drawdown_pct:.2%}")
         lines.append(f"- **净值快照**: {'已记录' if p.snapshot_recorded else '未记录'}")
+        if p.positions:
+            lines.append("")
+            lines.append("山寨币仅计入组合风险，不生成加仓建议。")
+            lines.append("")
+            lines.append(
+                "| 币种 | 角色 | 数量 | 现价 | 市值 | 仓位 | 未实现盈亏 | 行情质量 | 来源 |"
+            )
+            lines.append("|---|---|---:|---:|---:|---:|---:|---|---|")
+            for position in p.positions:
+                current_price = (
+                    f"{position.current_price:.8f}"
+                    if position.current_price is not None
+                    else "unavailable"
+                )
+                market_value = (
+                    f"{position.market_value:.2f}"
+                    if position.market_value is not None
+                    else "unavailable"
+                )
+                position_pct = (
+                    f"{position.position_pct:.1%}"
+                    if position.position_pct is not None
+                    else "unavailable"
+                )
+                unrealized = (
+                    f"{position.unrealized_pnl:.2f}"
+                    if position.unrealized_pnl is not None
+                    else "unavailable"
+                )
+                sources = ",".join(position.quote_sources) or "N/A"
+                lines.append(
+                    f"| {position.symbol} | {position.role} | "
+                    f"{position.quantity} | {current_price} | {market_value} | "
+                    f"{position_pct} | {unrealized} | "
+                    f"{position.quote_quality} | {sources} |"
+                )
+            single_source = [
+                position.symbol
+                for position in p.positions
+                if position.quote_quality == "single_source"
+            ]
+            if single_source:
+                lines.append("")
+                lines.append(
+                    "行情来源提示：以下币种当前仅有单一公共来源："
+                    + ", ".join(single_source)
+                )
         lines.append("")
 
         # Risk

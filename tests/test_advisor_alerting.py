@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +30,11 @@ def _brief(
     cooldown: str = "未激活",
     trigger: str = "等待高周期确认",
     run_id: str = "run-1",
+    portfolio_status: str = "available",
+    portfolio_issues: tuple[str, ...] = (),
+    crypto_ratio: Decimal = Decimal("0.50"),
+    total_crypto_limit_exceeded: bool = False,
+    strategy_limit_symbols: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     return SimpleNamespace(
         analysis_run_id=run_id,
@@ -47,6 +54,13 @@ def _brief(
             overall_risk_level=overall_risk,
             circuit_breaker_status=circuit,
             cooldown_status=cooldown,
+        ),
+        portfolio_section=SimpleNamespace(
+            valuation_status=portfolio_status,
+            portfolio_issue_symbols=portfolio_issues,
+            crypto_ratio=crypto_ratio,
+            total_crypto_limit_exceeded=total_crypto_limit_exceeded,
+            strategy_limit_symbols=strategy_limit_symbols,
         ),
     )
 
@@ -157,3 +171,101 @@ def test_alert_state_store_refuses_corrupted_state_without_overwrite(
         store.load()
 
     assert path.read_text(encoding="utf-8") == "not-json"
+
+
+def test_portfolio_quote_degradation_alerts_without_alt_action_event() -> None:
+    previous = snapshot_from_brief(_brief())
+    current = snapshot_from_brief(
+        _brief(
+            run_id="run-2",
+            portfolio_status="unavailable",
+            portfolio_issues=("HYPE/USDT",),
+        )
+    )
+
+    events = detect_alerts(previous, current)
+
+    assert [event.kind for event in events] == ["portfolio_data_degraded"]
+    assert events[0].symbol is None
+    assert all(event.kind != "action_change" for event in events)
+
+
+def test_portfolio_limit_crossing_alerts_only_on_worsening() -> None:
+    previous = snapshot_from_brief(
+        _brief(crypto_ratio=Decimal("0.59"), total_crypto_limit_exceeded=False)
+    )
+    current = snapshot_from_brief(
+        _brief(
+            run_id="run-2",
+            crypto_ratio=Decimal("0.61"),
+            total_crypto_limit_exceeded=True,
+        )
+    )
+
+    assert [event.kind for event in detect_alerts(previous, current)] == [
+        "total_crypto_limit_crossed"
+    ]
+    assert detect_alerts(current, previous) == []
+
+
+def test_strategy_limit_crossing_uses_portfolio_precomputed_symbols() -> None:
+    previous = snapshot_from_brief(_brief())
+    current = snapshot_from_brief(
+        _brief(run_id="run-2", strategy_limit_symbols=("BTC/USDT",))
+    )
+
+    events = detect_alerts(previous, current)
+
+    assert [event.kind for event in events] == ["strategy_limit_crossed"]
+    assert events[0].symbol == "BTC/USDT"
+
+
+def test_alert_state_version_two_loads_legacy_version_one(tmp_path: Path) -> None:
+    path = tmp_path / "alerts.json"
+    snapshot = snapshot_from_brief(_brief())
+    AlertStateStore(path).save(AlertState(snapshot=snapshot, sent_at={}))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["version"] = 1
+    for field in (
+        "portfolio_valuation_status",
+        "portfolio_issue_symbols",
+        "total_crypto_limit_exceeded",
+        "strategy_limit_symbols",
+    ):
+        payload["snapshot"].pop(field)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = AlertStateStore(path).load()
+
+    assert loaded is not None
+    assert loaded.snapshot.portfolio_valuation_status == "available"
+    assert loaded.snapshot.portfolio_issue_symbols == ()
+
+
+@pytest.mark.parametrize("mutation", ["root_list", "string_bool", "missing_v2_field"])
+def test_alert_state_rejects_malformed_version_two_without_overwrite(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    path = tmp_path / "alerts.json"
+    AlertStateStore(path).save(
+        AlertState(snapshot=snapshot_from_brief(_brief()), sent_at={})
+    )
+    payload: object = json.loads(path.read_text(encoding="utf-8"))
+    if mutation == "root_list":
+        payload = []
+    else:
+        assert isinstance(payload, dict)
+        snapshot = payload["snapshot"]
+        assert isinstance(snapshot, dict)
+        if mutation == "string_bool":
+            snapshot["total_crypto_limit_exceeded"] = "false"
+        else:
+            snapshot.pop("portfolio_valuation_status")
+    original = json.dumps(payload)
+    path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(AlertStateError, match="corrupt"):
+        AlertStateStore(path).load()
+
+    assert path.read_text(encoding="utf-8") == original

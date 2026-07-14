@@ -16,6 +16,7 @@ from crypto_quant.advisor.daily_brief import (
     DailyBrief,
     DailyBriefGenerator,
     PortfolioBrief,
+    PortfolioPositionBrief,
 )
 from crypto_quant.advisor.data_quality import (
     MarketDataValidator,
@@ -29,8 +30,8 @@ from crypto_quant.advisor.market_state import (
     MultiSymbolState,
 )
 from crypto_quant.advisor.portfolio_tracker import (
+    PositionValue,
     PortfolioTracker,
-    PortfolioValuationError,
 )
 from crypto_quant.advisor.risk_policy import (
     RiskContext,
@@ -42,6 +43,10 @@ from crypto_quant.advisor.signal_fusion import (
     PortfolioAdvice,
     SignalFusionEngine,
     TradingAdvice,
+)
+from crypto_quant.advisor.valuation_quotes import (
+    PublicValuationQuoteService,
+    ValuationQuoteBatch,
 )
 from crypto_quant.data.models import KlineData
 from crypto_quant.data.rest import (
@@ -65,6 +70,17 @@ class MarketDataService(Protocol):
     async def cross_check_usd(self, coin_id: str) -> dict[str, Any]: ...
 
 
+class ValuationQuoteService(Protocol):
+    """Point-in-time public quote batch used only for portfolio valuation."""
+
+    async def fetch(
+        self,
+        symbols: tuple[str, ...],
+        *,
+        as_of: datetime,
+    ) -> ValuationQuoteBatch: ...
+
+
 class InvestmentAdvisorAgent:
     """Read-only investment advisor agent."""
 
@@ -73,17 +89,53 @@ class InvestmentAdvisorAgent:
         config: AgentConfig,
         *,
         market_data: MarketDataService | None = None,
+        valuation_quotes: ValuationQuoteService | None = None,
         portfolio_tracker: PortfolioTracker | None = None,
         state_dir: Path | None = None,
         audit_writer: AuditWriter | None = None,
     ) -> None:
         self.config = config
-        self.market_data = market_data or self._default_market_data()
+        if market_data is None:
+            primary = BinanceSpotMarketData()
+            coingecko = CoinGeckoMarketData()
+            self.market_data = CompositeMarketDataService(
+                primary,
+                fallbacks=[],
+                coingecko=coingecko,
+            )
+            default_valuation_quotes: ValuationQuoteService = (
+                PublicValuationQuoteService(
+                    exchange=primary,
+                    coingecko=coingecko,
+                    coin_id_by_symbol=config.coin_id_by_symbol,
+                    max_age=timedelta(
+                        minutes=config.valuation.max_quote_age_minutes
+                    ),
+                    max_deviation=(
+                        config.data_quality.max_cross_source_deviation_pct
+                    ),
+                )
+            )
+        else:
+            self.market_data = market_data
+            primary = BinanceSpotMarketData()
+            coingecko = CoinGeckoMarketData()
+            default_valuation_quotes = PublicValuationQuoteService(
+                exchange=primary,
+                coingecko=coingecko,
+                coin_id_by_symbol=config.coin_id_by_symbol,
+                max_age=timedelta(minutes=config.valuation.max_quote_age_minutes),
+                max_deviation=config.data_quality.max_cross_source_deviation_pct,
+            )
+        self.valuation_quotes = valuation_quotes or default_valuation_quotes
+        state_root = state_dir or Path("state")
         self.portfolio = portfolio_tracker or PortfolioTracker(
-            state_file=(state_dir or Path("state")) / "advisor_portfolio.json"
+            state_file=state_root / "advisor_portfolio.json",
+            allowed_symbols=config.allowed_position_symbols,
+            timezone_name=config.schedule.timezone,
         )
         self.audit_writer = audit_writer or AuditWriter(
-            (state_dir or Path("state")) / "advisor-runs.jsonl"
+            state_root / "advisor-runs.jsonl"
         )
         self.market_engine = MarketStateEngine(**asdict(config.market_state))
         self.fusion_engine = SignalFusionEngine(
@@ -106,21 +158,39 @@ class InvestmentAdvisorAgent:
         cycle_time = now or datetime.now(timezone.utc)
         analysis_run_id = uuid4().hex
         batch = await self._fetch_all_data(cycle_time)
-        current_prices = self._extract_current_prices(batch)
-        try:
-            self.portfolio.validate_prices(current_prices)
-        except PortfolioValuationError:
+        quote_batch = await self._fetch_position_quotes(cycle_time)
+        current_prices = quote_batch.usable_prices()
+        position_values = self.portfolio.position_values(
+            current_prices,
+            strategy_symbols=frozenset(self.config.strategy_symbols),
+        )
+        position_briefs = self._position_briefs(position_values, quote_batch)
+        issue_symbols = tuple(
+            symbol
+            for symbol in self._nonzero_position_symbols()
+            if not quote_batch.quotes[symbol].usable
+        )
+        if issue_symbols:
             current_positions = {
-                symbol: Decimal("0") for symbol in self.config.symbols
+                symbol: Decimal("0") for symbol in self.config.strategy_symbols
             }
-            portfolio_brief = self.portfolio.unavailable_portfolio_brief()
+            portfolio_brief = self.portfolio.unavailable_portfolio_brief(
+                positions=position_briefs,
+                issue_symbols=issue_symbols,
+            )
         else:
             current_positions = {
                 symbol: self.portfolio.position_pct(symbol, current_prices)
-                for symbol in self.config.symbols
+                for symbol in self.config.strategy_symbols
             }
             self.portfolio.record_snapshot(current_prices, cycle_time)
-            portfolio_brief = self.portfolio.to_portfolio_brief(current_prices)
+            portfolio_brief = self.portfolio.to_portfolio_brief(
+                current_prices,
+                positions=position_briefs,
+                strategy_symbols=frozenset(self.config.strategy_symbols),
+                max_position_pct=self.config.portfolio.max_position_pct,
+                max_total_crypto_pct=self.config.portfolio.max_total_crypto_pct,
+            )
             portfolio_brief = replace(
                 portfolio_brief,
                 daily_drawdown_pct=self.portfolio.daily_drawdown(
@@ -152,7 +222,7 @@ class InvestmentAdvisorAgent:
                     and self.portfolio.manual_positions[symbol].quantity > 0
                     else Decimal("0")
                 )
-                for symbol in self.config.symbols
+                for symbol in self.config.strategy_symbols
             }
         brief = self.brief_generator.generate(
             advice,
@@ -181,6 +251,19 @@ class InvestmentAdvisorAgent:
                 "portfolio_valuation": {
                     "status": brief.portfolio_section.valuation_status,
                     "snapshot_recorded": brief.portfolio_section.snapshot_recorded,
+                    "issue_symbols": list(
+                        brief.portfolio_section.portfolio_issue_symbols
+                    ),
+                    "quotes": [
+                        {
+                            "symbol": symbol,
+                            "quality": quote.quality.value,
+                            "sources": list(quote.sources),
+                            "source_timestamp": quote.source_timestamp,
+                            "issue_codes": list(quote.issue_codes),
+                        }
+                        for symbol, quote in sorted(quote_batch.quotes.items())
+                    ],
                 },
                 "risk_level": brief.risk_section.overall_risk_level,
                 "symbols": [
@@ -220,12 +303,12 @@ class InvestmentAdvisorAgent:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Run a read-only, single-symbol check."""
-        if symbol not in self.config.symbols:
+        if symbol not in self.config.strategy_symbols:
             raise ValueError(f"unsupported symbol: {symbol}")
         cycle_time = now or datetime.now(timezone.utc)
         requested_symbols = tuple(
             configured_symbol
-            for configured_symbol in self.config.symbols
+            for configured_symbol in self.config.strategy_symbols
             if configured_symbol == symbol
             or (
                 configured_symbol in self.portfolio.manual_positions
@@ -236,18 +319,36 @@ class InvestmentAdvisorAgent:
         series_by_interval = batch[symbol]
         series = [series_by_interval[key] for key in ("1h", "4h", "1d")]
         combined_status = self._combined_quality_status(series)
-        prices = self._extract_current_prices(batch)
-        try:
-            self.portfolio.validate_prices(prices)
-        except PortfolioValuationError:
+        quote_batch = await self._fetch_position_quotes(cycle_time)
+        prices = quote_batch.usable_prices()
+        position_values = self.portfolio.position_values(
+            prices,
+            strategy_symbols=frozenset(self.config.strategy_symbols),
+        )
+        position_briefs = self._position_briefs(position_values, quote_batch)
+        issue_symbols = tuple(
+            held_symbol
+            for held_symbol in self._nonzero_position_symbols()
+            if not quote_batch.quotes[held_symbol].usable
+        )
+        if issue_symbols:
             valuation_status = "unavailable"
             current_pct = Decimal("0")
-            portfolio_brief = self.portfolio.unavailable_portfolio_brief()
+            portfolio_brief = self.portfolio.unavailable_portfolio_brief(
+                positions=position_briefs,
+                issue_symbols=issue_symbols,
+            )
             effective_status = QualityStatus.CONFLICTED
         else:
             valuation_status = "available"
             current_pct = self.portfolio.position_pct(symbol, prices)
-            portfolio_brief = self.portfolio.to_portfolio_brief(prices)
+            portfolio_brief = self.portfolio.to_portfolio_brief(
+                prices,
+                positions=position_briefs,
+                strategy_symbols=frozenset(self.config.strategy_symbols),
+                max_position_pct=self.config.portfolio.max_position_pct,
+                max_total_crypto_pct=self.config.portfolio.max_total_crypto_pct,
+            )
             effective_status = combined_status
         if combined_status is QualityStatus.GOOD:
             state = self.market_engine.analyze(
@@ -324,7 +425,7 @@ class InvestmentAdvisorAgent:
         now: datetime,
     ) -> dict[str, dict[str, MarketSeries]]:
         """Fetch every configured series concurrently, then validate once."""
-        return await self._fetch_data(self.config.symbols, now)
+        return await self._fetch_data(self.config.strategy_symbols, now)
 
     async def _fetch_data(
         self,
@@ -500,6 +601,7 @@ class InvestmentAdvisorAgent:
         symbol_advices = self._clamp_portfolio_targets(
             symbol_advices,
             current_positions,
+            portfolio_brief.valuation_only_ratio,
         )
         if portfolio_brief.valuation_status != "available":
             symbol_advices = {
@@ -520,23 +622,12 @@ class InvestmentAdvisorAgent:
                 )
                 for symbol, item in symbol_advices.items()
             }
-        total_target_crypto = sum(
-            (
-                advice.target_position_pct
-                for advice in symbol_advices.values()
-            ),
-            Decimal("0"),
-        )
         cash_suggestion = (
             None
             if portfolio_brief.valuation_status != "available"
-            else max(
-                Decimal("0.5"),
-                Decimal("1")
-                - min(
-                    total_target_crypto,
-                    self.config.portfolio.max_total_crypto_pct,
-                ),
+            else self._cash_ratio_suggestion(
+                symbol_advices,
+                portfolio_brief.valuation_only_ratio,
             )
         )
         actions = {advice.action for advice in symbol_advices.values()}
@@ -565,13 +656,17 @@ class InvestmentAdvisorAgent:
         self,
         advices: dict[str, TradingAdvice],
         current_positions: dict[str, Decimal],
+        valuation_only_ratio: Decimal,
     ) -> dict[str, TradingAdvice]:
         """Apply one deterministic portfolio-wide cap after per-symbol policy."""
+        cap = max(
+            Decimal("0"),
+            self.config.portfolio.max_total_crypto_pct - valuation_only_ratio,
+        )
         total = sum(
             (item.target_position_pct for item in advices.values()),
             Decimal("0"),
         )
-        cap = self.config.portfolio.max_total_crypto_pct
         if total <= cap or total <= 0:
             return advices
 
@@ -600,9 +695,65 @@ class InvestmentAdvisorAgent:
                 item,
                 action=action,
                 target_position_pct=target,
-                reason=item.reason + "；目标仓位已按组合总上限统一收紧",
+                reason=item.reason + "；目标仓位已按完整组合上限统一收紧",
             )
         return clamped
+
+    def _cash_ratio_suggestion(
+        self,
+        symbol_advices: dict[str, TradingAdvice],
+        valuation_only_ratio: Decimal,
+    ) -> Decimal:
+        strategy_target = sum(
+            (item.target_position_pct for item in symbol_advices.values()),
+            Decimal("0"),
+        )
+        complete_target = min(
+            self.config.portfolio.max_total_crypto_pct,
+            strategy_target + valuation_only_ratio,
+        )
+        return Decimal("1") - complete_target
+
+    def _nonzero_position_symbols(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(
+                symbol
+                for symbol, position in self.portfolio.manual_positions.items()
+                if position.quantity > 0
+            )
+        )
+
+    async def _fetch_position_quotes(self, as_of: datetime) -> ValuationQuoteBatch:
+        symbols = self._nonzero_position_symbols()
+        if not symbols:
+            return ValuationQuoteBatch(as_of=as_of, quotes={})
+        return await self.valuation_quotes.fetch(symbols, as_of=as_of)
+
+    @staticmethod
+    def _position_briefs(
+        values: tuple[PositionValue, ...],
+        quote_batch: ValuationQuoteBatch,
+    ) -> tuple[PortfolioPositionBrief, ...]:
+        rows: list[PortfolioPositionBrief] = []
+        for value in values:
+            quote = quote_batch.quotes[value.symbol]
+            rows.append(
+                PortfolioPositionBrief(
+                    symbol=value.symbol,
+                    role=value.role,
+                    quantity=value.quantity,
+                    avg_entry_price=value.avg_entry_price,
+                    current_price=value.current_price,
+                    market_value=value.market_value,
+                    cost_basis=value.cost_basis,
+                    unrealized_pnl=value.unrealized_pnl,
+                    position_pct=value.position_pct,
+                    quote_quality=quote.quality.value,
+                    quote_sources=quote.sources,
+                    quote_timestamp=quote.source_timestamp,
+                )
+            )
+        return tuple(rows)
 
     @staticmethod
     def _extract_current_prices(
@@ -648,16 +799,6 @@ class InvestmentAdvisorAgent:
         ):
             return None
         return return_correlation(list(btc.bars), list(eth.bars))
-
-    @staticmethod
-    def _default_market_data() -> CompositeMarketDataService:
-        primary = BinanceSpotMarketData()
-        coingecko = CoinGeckoMarketData()
-        return CompositeMarketDataService(
-            primary,
-            fallbacks=[],
-            coingecko=coingecko,
-        )
 
     def record_trade_result(
         self,

@@ -18,6 +18,11 @@ from crypto_quant.advisor.market_state import MarketState, MarketStateEngine
 from crypto_quant.advisor.portfolio_tracker import PortfolioTracker
 from crypto_quant.advisor.risk_policy import RiskContext, RiskPolicy
 from crypto_quant.advisor.signal_fusion import AdviceAction, TradingAdvice
+from crypto_quant.advisor.valuation_quotes import (
+    QuoteQuality,
+    ValuationQuote,
+    ValuationQuoteBatch,
+)
 from crypto_quant.data.models import KlineData
 
 
@@ -59,6 +64,47 @@ class FakeMarketData:
         self.reference_calls.append(coin_id)
         price = "60035" if coin_id == "bitcoin" else "3035"
         return {coin_id: {"usd": price}}
+
+
+class FakeValuationQuoteService:
+    def __init__(self, quotes: dict[str, ValuationQuote]) -> None:
+        self.quotes = quotes
+        self.calls: list[tuple[tuple[str, ...], datetime]] = []
+
+    async def fetch(
+        self,
+        symbols: tuple[str, ...],
+        *,
+        as_of: datetime,
+    ) -> ValuationQuoteBatch:
+        self.calls.append((symbols, as_of))
+        return ValuationQuoteBatch(
+            as_of=as_of,
+            quotes={symbol: self.quotes[symbol] for symbol in symbols},
+        )
+
+
+def good_quote(symbol: str, price: str, now: datetime) -> ValuationQuote:
+    return ValuationQuote(
+        symbol=symbol,
+        price=Decimal(price),
+        quality=QuoteQuality.CROSS_CHECKED,
+        sources=("BINANCE", "COINGECKO"),
+        source_timestamp=now,
+        retrieved_at=now,
+    )
+
+
+def missing_quote(symbol: str, now: datetime) -> ValuationQuote:
+    return ValuationQuote(
+        symbol=symbol,
+        price=None,
+        quality=QuoteQuality.MISSING,
+        sources=(),
+        source_timestamp=None,
+        retrieved_at=now,
+        issue_codes=("reference_unavailable",),
+    )
 
 
 class MissingReferenceMarketData(FakeMarketData):
@@ -188,6 +234,9 @@ async def test_daily_cycle_reports_real_nonzero_current_position(
     agent = InvestmentAdvisorAgent(
         config,
         market_data=FakeMarketData(now),
+        valuation_quotes=FakeValuationQuoteService(
+            {"BTC/USDT": good_quote("BTC/USDT", "60025", now)}
+        ),
         portfolio_tracker=tracker,
     )
 
@@ -339,6 +388,9 @@ async def test_held_position_data_outage_emits_auditable_degraded_report(
     agent = InvestmentAdvisorAgent(
         load_agent_config("config/agent.yaml"),
         market_data=CompleteFailureMarketData(now),
+        valuation_quotes=FakeValuationQuoteService(
+            {"BTC/USDT": missing_quote("BTC/USDT", now)}
+        ),
         portfolio_tracker=tracker,
         audit_writer=AuditWriter(audit_path),
     )
@@ -380,6 +432,9 @@ async def test_quick_check_fetches_marks_for_other_nonzero_holdings(
     agent = InvestmentAdvisorAgent(
         load_agent_config("config/agent.yaml"),
         market_data=fake,
+        valuation_quotes=FakeValuationQuoteService(
+            {"ETH/USDT": good_quote("ETH/USDT", "3025", now)}
+        ),
         portfolio_tracker=tracker,
     )
 
@@ -424,12 +479,159 @@ def test_portfolio_targets_are_deterministically_clamped_to_total_cap(
     clamped = agent._clamp_portfolio_targets(
         candidates,
         {symbol: Decimal("0") for symbol in config.symbols},
+        Decimal("0"),
     )
     targets = {symbol: item.target_position_pct for symbol, item in clamped.items()}
 
     assert sum(targets.values(), Decimal("0")) == Decimal("0.50")
     assert targets == {"BTC/USDT": Decimal("0.25"), "ETH/USDT": Decimal("0.25")}
     assert all(item.action is AdviceAction.INCREASE for item in clamped.values())
+
+
+@pytest.mark.asyncio
+async def test_daily_cycle_analyzes_only_btc_eth_but_values_every_holding(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 7, 14, 8, 0, tzinfo=timezone.utc)
+    config = load_agent_config("config/agent.yaml")
+    tracker = PortfolioTracker(
+        tmp_path / "portfolio.json",
+        allowed_symbols=config.allowed_position_symbols,
+    )
+    tracker.set_cash(Decimal("9000"))
+    tracker.add_position("BTC/USDT", Decimal("0.1"), Decimal("79000"))
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+    market = FakeMarketData(now)
+    quotes = FakeValuationQuoteService(
+        {
+            "BTC/USDT": good_quote("BTC/USDT", "70000", now),
+            "HYPE/USDT": good_quote("HYPE/USDT", "63.6", now),
+        }
+    )
+    agent = InvestmentAdvisorAgent(
+        config,
+        market_data=market,
+        valuation_quotes=quotes,
+        portfolio_tracker=tracker,
+    )
+
+    brief = await agent.run_daily_cycle(now=now)
+
+    assert len(market.calls) == 6
+    assert {section.symbol for section in brief.symbol_sections} == {
+        "BTC/USDT",
+        "ETH/USDT",
+    }
+    assert quotes.calls == [(("BTC/USDT", "HYPE/USDT"), now)]
+    assert brief.portfolio_section.total_nav == Decimal("17272.0")
+    assert {item.symbol for item in brief.portfolio_section.positions} == {
+        "BTC/USDT",
+        "HYPE/USDT",
+    }
+    markdown = agent.brief_generator.render_markdown(brief)
+    assert "山寨币仅计入组合风险，不生成加仓建议。" in markdown
+    assert "HYPE/USDT" in markdown
+
+
+@pytest.mark.asyncio
+async def test_missing_alt_quote_skips_snapshot_and_vetoes_btc_increase(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 7, 14, 8, 0, tzinfo=timezone.utc)
+    config = load_agent_config("config/agent.yaml")
+    tracker = PortfolioTracker(
+        tmp_path / "portfolio.json",
+        allowed_symbols=config.allowed_position_symbols,
+    )
+    tracker.set_cash(Decimal("9000"))
+    tracker.add_position("BTC/USDT", Decimal("0.1"), Decimal("79000"))
+    tracker.add_position("HYPE/USDT", Decimal("20"), Decimal("70"))
+    quotes = FakeValuationQuoteService(
+        {
+            "BTC/USDT": good_quote("BTC/USDT", "70000", now),
+            "HYPE/USDT": missing_quote("HYPE/USDT", now),
+        }
+    )
+    agent = InvestmentAdvisorAgent(
+        config,
+        market_data=FakeMarketData(now),
+        valuation_quotes=quotes,
+        portfolio_tracker=tracker,
+    )
+
+    brief = await agent.run_daily_cycle(now=now)
+
+    btc = next(item for item in brief.symbol_sections if item.symbol == "BTC/USDT")
+    assert brief.portfolio_section.valuation_status == "unavailable"
+    assert brief.portfolio_section.snapshot_recorded is False
+    assert tracker.history == []
+    assert btc.advice_action in {AdviceAction.WATCH.value, AdviceAction.HOLD.value}
+    assert btc.target_position == btc.current_position
+
+
+def test_full_portfolio_cap_reserves_valuation_only_exposure(tmp_path: Path) -> None:
+    config = load_agent_config("config/agent.yaml")
+    agent = InvestmentAdvisorAgent(
+        config,
+        portfolio_tracker=PortfolioTracker(tmp_path / "portfolio.json"),
+    )
+    candidate = TradingAdvice(
+        symbol="BTC/USDT",
+        action=AdviceAction.INCREASE,
+        confidence=Decimal("0.8"),
+        target_position_pct=Decimal("0.34"),
+        reason="trend",
+        trigger="trend",
+        invalidation_conditions=(),
+        valid_for_hours=72,
+        risk_level="moderate",
+        expected_scenarios=(),
+    )
+
+    clamped = agent._clamp_portfolio_targets(
+        {"BTC/USDT": candidate},
+        {"BTC/USDT": Decimal("0.34")},
+        Decimal("0.30"),
+    )
+
+    assert clamped["BTC/USDT"].target_position_pct == Decimal("0.30")
+    assert clamped["BTC/USDT"].action is AdviceAction.REDUCE
+
+
+def test_two_strategy_targets_share_remaining_full_portfolio_budget(
+    tmp_path: Path,
+) -> None:
+    config = load_agent_config("config/agent.yaml")
+    agent = InvestmentAdvisorAgent(
+        config,
+        portfolio_tracker=PortfolioTracker(tmp_path / "portfolio.json"),
+    )
+    candidates = {
+        symbol: TradingAdvice(
+            symbol=symbol,
+            action=AdviceAction.INCREASE,
+            confidence=Decimal("0.8"),
+            target_position_pct=Decimal("0.35"),
+            reason="trend",
+            trigger="trend",
+            invalidation_conditions=(),
+            valid_for_hours=72,
+            risk_level="moderate",
+            expected_scenarios=(),
+        )
+        for symbol in config.strategy_symbols
+    }
+
+    clamped = agent._clamp_portfolio_targets(
+        candidates,
+        {symbol: Decimal("0") for symbol in config.strategy_symbols},
+        Decimal("0.20"),
+    )
+
+    assert sum(
+        (item.target_position_pct for item in clamped.values()), Decimal("0")
+    ) == Decimal("0.40")
+    assert agent._cash_ratio_suggestion(clamped, Decimal("0.20")) == Decimal("0.40")
 
 
 @pytest.mark.asyncio

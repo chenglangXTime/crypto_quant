@@ -66,7 +66,7 @@ async def test_daily_cycle_appends_one_complete_audit_event(tmp_path: Path) -> N
     assert len(rows) == 1
     row = rows[0]
     assert brief.analysis_run_id == row["analysis_run_id"]
-    assert brief.rule_version == row["rule_version"] == "advisor-v1"
+    assert brief.rule_version == row["rule_version"] == "advisor-v1.1"
     assert row["as_of"] == now.isoformat()
     assert row["portfolio_nav"] == "100000"
     assert row["symbols"] == [
