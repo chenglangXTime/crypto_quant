@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,27 @@ class DataQualityConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduleConfig:
+    timezone: str = "Asia/Shanghai"
+    daily_brief_time: str = "08:00"
+    event_check_interval_hours: int = 4
+    alert_cooldown_hours: int = 24
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationConfig:
+    enabled: bool = True
+    channel: str = "serverchan"
+    timeout_seconds: int = 10
+    max_payload_bytes: int = 4000
+
+
+@dataclass(frozen=True, slots=True)
+class InformationConfig:
+    external_sources_enabled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class AgentConfig:
     rule_version: str
     symbols: tuple[str, ...]
@@ -57,6 +79,9 @@ class AgentConfig:
     signal_fusion: SignalFusionConfig
     risk: AdvisorRiskConfig
     data_quality: DataQualityConfig
+    schedule: ScheduleConfig
+    notification: NotificationConfig
+    information: InformationConfig
 
     @property
     def max_position_pct(self) -> Decimal:
@@ -79,6 +104,13 @@ def _decimal(section: dict[str, Any], key: str, default: str) -> Decimal:
     return Decimal(str(section.get(key, default)))
 
 
+def _bool(section: dict[str, Any], key: str, default: bool) -> bool:
+    value = section.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
 def load_agent_config(path: str | Path) -> AgentConfig:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     agent = raw.get("agent", {})
@@ -87,6 +119,21 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     signal = raw.get("signal_fusion", {})
     risk = raw.get("risk", {})
     quality = raw.get("data_quality", {})
+    schedule = raw.get("schedule", {})
+    notification = raw.get("notification", {})
+    information = raw.get("information", {})
+
+    credential_keys = {
+        "sendkey",
+        "serverchan_sendkey",
+        "webhook",
+        "webhook_url",
+        "secret",
+        "token",
+        "api_key",
+    }
+    if any(str(key).lower() in credential_keys for key in notification):
+        raise ValueError("notification credential values must come from the environment")
 
     config = AgentConfig(
         rule_version=str(raw.get("rule_version", "advisor-v1")),
@@ -142,6 +189,25 @@ def load_agent_config(path: str | Path) -> AgentConfig:
                 quality, "max_cross_source_deviation_pct", "0.02"
             ),
         ),
+        schedule=ScheduleConfig(
+            timezone=str(schedule.get("timezone", "Asia/Shanghai")),
+            daily_brief_time=str(schedule.get("daily_brief_time", "08:00")),
+            event_check_interval_hours=int(
+                schedule.get("event_check_interval_hours", 4)
+            ),
+            alert_cooldown_hours=int(schedule.get("alert_cooldown_hours", 24)),
+        ),
+        notification=NotificationConfig(
+            enabled=_bool(notification, "enabled", True),
+            channel=str(notification.get("channel", "serverchan")),
+            timeout_seconds=int(notification.get("timeout_seconds", 10)),
+            max_payload_bytes=int(notification.get("max_payload_bytes", 4000)),
+        ),
+        information=InformationConfig(
+            external_sources_enabled=_bool(
+                information, "external_sources_enabled", False
+            ),
+        ),
     )
     if config.portfolio.max_total_crypto_pct < config.portfolio.max_position_pct:
         raise ValueError("max_total_crypto_pct must be >= max_position_pct")
@@ -158,4 +224,26 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     ):
         if value < 0 or value > 1:
             raise ValueError("percentage configuration values must be between 0 and 1")
+    try:
+        ZoneInfo(config.schedule.timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError("timezone must be a valid IANA timezone") from exc
+    if config.schedule.timezone != "Asia/Shanghai":
+        raise ValueError("timezone must be Asia/Shanghai")
+    if config.schedule.daily_brief_time != "08:00":
+        raise ValueError("daily_brief_time must be 08:00")
+    if config.timezone_offset != 8:
+        raise ValueError("timezone_offset must be 8 for Asia/Shanghai")
+    if config.schedule.event_check_interval_hours != 4:
+        raise ValueError("event_check_interval_hours must be 4")
+    if config.schedule.alert_cooldown_hours <= 0:
+        raise ValueError("alert_cooldown_hours must be positive")
+    if config.notification.channel not in {"serverchan", "none"}:
+        raise ValueError("notification channel must be serverchan or none")
+    if not 1 <= config.notification.timeout_seconds <= 60:
+        raise ValueError("notification timeout_seconds must be between 1 and 60")
+    if not 512 <= config.notification.max_payload_bytes <= 8000:
+        raise ValueError("notification max_payload_bytes must be between 512 and 8000")
+    if config.information.external_sources_enabled:
+        raise ValueError("external information sources are disabled in phase 2")
     return config

@@ -173,6 +173,7 @@ async def test_daily_cycle_uses_real_bars_and_records_one_snapshot(
     )
     assert "2026-07-13 08:00 UTC+08:00" in agent.brief_generator.render_markdown(brief)
     assert "2026-07-13 08:00 UTC+08:00" in brief.title
+    assert brief.next_check == now + timedelta(hours=4)
 
 
 @pytest.mark.asyncio

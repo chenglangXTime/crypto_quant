@@ -558,7 +558,7 @@ class InvestmentAdvisorAgent:
             ),
             macro_warnings=["宏观信息层：unavailable（未接入，不参与数值决策）"],
             next_check_time=now
-            + timedelta(hours=self.config.report_interval_hours),
+            + timedelta(hours=self.config.schedule.event_check_interval_hours),
         )
 
     def _clamp_portfolio_targets(

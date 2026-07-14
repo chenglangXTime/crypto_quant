@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -102,6 +103,14 @@ def test_cli_rejects_out_of_scope_or_negative_manual_inputs(argv: list[str]) -> 
         parser.parse_args(argv)
 
 
+@pytest.mark.parametrize("mode", ["daily", "event"])
+def test_cli_accepts_one_shot_scheduled_modes(mode: str) -> None:
+    args = build_parser().parse_args(["scheduled", mode])
+
+    assert args.command == "scheduled"
+    assert args.mode == mode
+
+
 @pytest.mark.asyncio
 async def test_run_brief_json_stdout_is_standalone_document(
     capsys: pytest.CaptureFixture[str],
@@ -129,3 +138,12 @@ def test_advisor_package_has_no_execution_imports() -> None:
     assert "crypto_quant.execution" not in source
     assert "submit_live_order" not in source
     assert "BINANCE_API_SECRET" not in source
+
+
+def test_advisor_source_has_no_serverchan_credential_literals() -> None:
+    files = list(Path("crypto_quant/advisor").glob("*.py"))
+    files.extend(Path("scripts").glob("*.py"))
+    source = "\n".join(path.read_text(encoding="utf-8") for path in files)
+
+    if re.search(r"SCT[0-9A-Za-z_-]{8,}", source):
+        pytest.fail("hard-coded ServerChan credential literal found")

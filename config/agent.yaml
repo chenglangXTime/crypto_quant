@@ -33,5 +33,20 @@
     "required_bars": {"1h": 25, "4h": 20, "1d": 35},
     "max_age_minutes": {"1h": 120, "4h": 480, "1d": 2880},
     "max_cross_source_deviation_pct": "0.02"
+  },
+  "schedule": {
+    "timezone": "Asia/Shanghai",
+    "daily_brief_time": "08:00",
+    "event_check_interval_hours": 4,
+    "alert_cooldown_hours": 24
+  },
+  "notification": {
+    "enabled": true,
+    "channel": "serverchan",
+    "timeout_seconds": 10,
+    "max_payload_bytes": 4000
+  },
+  "information": {
+    "external_sources_enabled": false
   }
 }

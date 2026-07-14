@@ -1,4 +1,5 @@
 import argparse
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -96,6 +97,70 @@ def test_loaded_config_constructs_legacy_advisor_agent(tmp_path: Path) -> None:
     agent = InvestmentAdvisorAgent(config, state_dir=tmp_path)
 
     assert agent.config is config
+
+
+def test_load_agent_config_wires_phase_two_schedule_and_notification(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "agent.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schedule": {
+                    "timezone": "Asia/Shanghai",
+                    "daily_brief_time": "08:00",
+                    "event_check_interval_hours": 4,
+                    "alert_cooldown_hours": 24,
+                },
+                "notification": {
+                    "enabled": True,
+                    "channel": "serverchan",
+                    "timeout_seconds": 10,
+                    "max_payload_bytes": 4000,
+                },
+                "information": {"external_sources_enabled": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_agent_config(path)
+
+    assert config.schedule.timezone == "Asia/Shanghai"
+    assert config.schedule.daily_brief_time == "08:00"
+    assert config.schedule.event_check_interval_hours == 4
+    assert config.schedule.alert_cooldown_hours == 24
+    assert config.notification.enabled is True
+    assert config.notification.channel == "serverchan"
+    assert config.notification.timeout_seconds == 10
+    assert config.notification.max_payload_bytes == 4000
+    assert config.information.external_sources_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        ({"schedule": {"timezone": "UTC+8"}}, "timezone"),
+        ({"schedule": {"daily_brief_time": "8am"}}, "daily_brief_time"),
+        ({"schedule": {"daily_brief_time": "09:00"}}, "daily_brief_time"),
+        ({"agent": {"timezone_offset": 7}}, "timezone_offset"),
+        ({"schedule": {"event_check_interval_hours": 5}}, "event_check_interval_hours"),
+        ({"schedule": {"alert_cooldown_hours": 0}}, "alert_cooldown_hours"),
+        ({"notification": {"channel": "email"}}, "channel"),
+        ({"notification": {"sendkey": "must-not-be-here"}}, "credential"),
+        ({"information": {"external_sources_enabled": True}}, "external information"),
+    ],
+)
+def test_load_agent_config_rejects_unsafe_phase_two_configuration(
+    tmp_path: Path,
+    section: dict[str, object],
+    message: str,
+) -> None:
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps(section), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_agent_config(path)
 
 
 @pytest.mark.asyncio

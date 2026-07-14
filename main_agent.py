@@ -6,13 +6,18 @@ import argparse
 import asyncio
 import json
 import sys
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from crypto_quant.advisor import InvestmentAdvisorAgent
+from crypto_quant.advisor.alerting import AlertStateStore
+from crypto_quant.advisor.audit import AuditWriter
 from crypto_quant.advisor.config import AgentConfig, load_agent_config
 from crypto_quant.advisor.daily_brief import DailyBrief, DailyBriefGenerator
+from crypto_quant.advisor.notification import build_notification_sink
+from crypto_quant.advisor.scheduled_runner import ScheduledAdvisorRunner
 
 
 SUPPORTED_SYMBOLS = ("BTC/USDT", "ETH/USDT")
@@ -136,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
     cash_parser.add_argument("amount", type=non_negative_decimal)
     cash_parser.add_argument("--currency", choices=["USDT"], default="USDT")
 
+    scheduled_parser = subparsers.add_parser(
+        "scheduled", help="Run one launchd-friendly scheduled cycle"
+    )
+    scheduled_parser.add_argument("mode", choices=["daily", "event"])
+
     return parser
 
 
@@ -167,7 +177,7 @@ async def run_check(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> 
         raise ValueError(f"unsupported symbol: {args.symbol}")
 
     print(f"🔍 Quick checking {args.symbol}...", file=sys.stderr, flush=True)
-    result = await agent.run_quick_check(args.symbol)
+    result: dict[str, Any] = await agent.run_quick_check(args.symbol)
 
     output = json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -227,13 +237,49 @@ def run_cash(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> dict[st
     return {"cash": args.amount, "currency": args.currency}
 
 
+async def run_scheduled(
+    agent: InvestmentAdvisorAgent,
+    args: argparse.Namespace,
+    config: AgentConfig,
+    state_dir: Path,
+) -> dict[str, Any]:
+    """Run one scheduled cycle; launchd owns recurrence."""
+    runner = ScheduledAdvisorRunner(
+        agent=agent,
+        sink=build_notification_sink(config.notification),
+        state_store=AlertStateStore(state_dir / "advisor-alert-state.json"),
+        notification_audit=AuditWriter(state_dir / "advisor-notifications.jsonl"),
+        cooldown_hours=config.schedule.alert_cooldown_hours,
+    )
+    result = await runner.run(args.mode, now=datetime.now(timezone.utc))
+    payload = {
+        "status": "success",
+        "mode": result.mode,
+        "analysis_run_id": result.analysis_run_id,
+        "alert_count": result.alert_count,
+        "notification_status": (
+            result.notification_result.status
+            if result.notification_result is not None
+            else "not_needed"
+        ),
+        "notification_error_code": (
+            result.notification_result.error_code
+            if result.notification_result is not None
+            else None
+        ),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return payload
+
+
 async def main_async() -> dict[str, Any]:
     """Async main entry."""
     parser = build_parser()
     args = parser.parse_args()
 
     config: AgentConfig = load_agent_config(args.config)
-    agent = InvestmentAdvisorAgent(config, state_dir=Path(args.state_dir))
+    state_dir = Path(args.state_dir)
+    agent = InvestmentAdvisorAgent(config, state_dir=state_dir)
 
     if args.command == "brief":
         result = await run_brief(agent, args)
@@ -243,6 +289,8 @@ async def main_async() -> dict[str, Any]:
         result = run_position(agent, args)
     elif args.command == "cash":
         result = run_cash(agent, args)
+    elif args.command == "scheduled":
+        result = await run_scheduled(agent, args, config, state_dir)
     else:
         parser.print_help()
         result = {}

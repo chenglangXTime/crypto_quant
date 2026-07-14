@@ -119,6 +119,68 @@ Each successful daily brief appends one versioned audit event to
 `state/advisor-runs.jsonl`. Markdown and JSON reports include the analysis run
 ID and rule version so the final advice can be matched to its input summary.
 
+### Phase 2: Scheduled Read-Only Notifications
+
+Phase 2 adds ServerChan delivery and deterministic change alerts. Credentials
+are read only from `SERVERCHAN_SENDKEY`; they are never accepted in
+`config/agent.yaml`, written to state, or included in notification audit logs.
+External news and macro sources remain disabled.
+
+Run either one-shot mode manually before enabling `launchd`:
+
+```bash
+read -s "SERVERCHAN_SENDKEY?ServerChan SendKey: "
+export SERVERCHAN_SENDKEY
+.venv/bin/python main_agent.py scheduled daily
+.venv/bin/python main_agent.py scheduled event
+unset SERVERCHAN_SENDKEY
+```
+
+The daily mode always sends the 08:00 brief and reuses that same analysis batch
+for event detection. Event mode sends only when an action changes, risk rises,
+a drawdown/cooldown activates, data quality degrades, or the multi-timeframe
+market state changes. Identical event keys are suppressed for 24 hours.
+
+The example launch agents contain no credential values:
+
+- `scripts/com.crypto-advisor.daily.plist.example` runs at 08:00.
+- `scripts/com.crypto-advisor.events.plist.example` runs at 00:00, 04:00,
+  12:00, 16:00, and 20:00; 08:00 is intentionally omitted.
+
+Replace `__PROJECT_DIR__` with the absolute checkout path before copying the
+files to `~/Library/LaunchAgents`. The Mac must use the `Asia/Shanghai` system
+timezone so launchd's calendar times match the advisor configuration. A typical
+installation is:
+
+```bash
+PROJECT_DIR="$(pwd -P)"
+mkdir -p "$PROJECT_DIR/logs" "$HOME/Library/LaunchAgents"
+sed "s|__PROJECT_DIR__|$PROJECT_DIR|g" scripts/com.crypto-advisor.daily.plist.example \
+  > "$HOME/Library/LaunchAgents/com.crypto-advisor.daily.plist"
+sed "s|__PROJECT_DIR__|$PROJECT_DIR|g" scripts/com.crypto-advisor.events.plist.example \
+  > "$HOME/Library/LaunchAgents/com.crypto-advisor.events.plist"
+plutil -lint "$HOME/Library/LaunchAgents/com.crypto-advisor.daily.plist"
+plutil -lint "$HOME/Library/LaunchAgents/com.crypto-advisor.events.plist"
+```
+
+Supply the key to the GUI launchd session without placing it in a plist or
+shell history, then load the two jobs:
+
+```bash
+read -s "SERVERCHAN_SENDKEY?ServerChan SendKey: "
+launchctl setenv SERVERCHAN_SENDKEY "$SERVERCHAN_SENDKEY"
+unset SERVERCHAN_SENDKEY
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.crypto-advisor.daily.plist"
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.crypto-advisor.events.plist"
+```
+
+Notification metadata is appended to `state/advisor-notifications.jsonl`.
+Payloads, webhook URLs, credentials, and manual portfolio notes are excluded.
+A missing key or delivery failure is recorded as a safe status code and never
+changes the structured advice or triggers a trade.
+
 ## Live Mode
 
 ```bash
