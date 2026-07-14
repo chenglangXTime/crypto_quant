@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 @dataclass(frozen=True, slots=True)
 class PortfolioPolicyConfig:
-    max_position_pct: Decimal = Decimal("0.25")
-    max_total_crypto_pct: Decimal = Decimal("0.50")
+    max_position_pct: Decimal = Decimal("0.35")
+    max_total_crypto_pct: Decimal = Decimal("0.60")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +34,8 @@ class SignalFusionConfig:
 
 @dataclass(frozen=True, slots=True)
 class AdvisorRiskConfig:
-    max_daily_drawdown_pct: Decimal = Decimal("0.02")
-    max_total_drawdown_pct: Decimal = Decimal("0.08")
+    max_daily_drawdown_pct: Decimal = Decimal("0.05")
+    max_total_drawdown_pct: Decimal = Decimal("0.10")
     max_return_correlation: Decimal = Decimal("0.85")
 
 
@@ -68,9 +68,21 @@ class InformationConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ValuationAssetConfig:
+    symbol: str
+    coin_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ValuationConfig:
+    assets: tuple[ValuationAssetConfig, ...]
+    max_quote_age_minutes: int = 30
+
+
+@dataclass(frozen=True, slots=True)
 class AgentConfig:
     rule_version: str
-    symbols: tuple[str, ...]
+    strategy_symbols: tuple[str, ...]
     intervals: tuple[str, ...]
     report_interval_hours: int
     timezone_offset: int
@@ -79,9 +91,28 @@ class AgentConfig:
     signal_fusion: SignalFusionConfig
     risk: AdvisorRiskConfig
     data_quality: DataQualityConfig
+    valuation: ValuationConfig
     schedule: ScheduleConfig
     notification: NotificationConfig
     information: InformationConfig
+
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        return self.strategy_symbols
+
+    @property
+    def allowed_position_symbols(self) -> frozenset[str]:
+        return frozenset(
+            (*self.strategy_symbols, *(asset.symbol for asset in self.valuation.assets))
+        )
+
+    @property
+    def coin_id_by_symbol(self) -> dict[str, str]:
+        return {
+            "BTC/USDT": "bitcoin",
+            "ETH/USDT": "ethereum",
+            **{asset.symbol: asset.coin_id for asset in self.valuation.assets},
+        }
 
     @property
     def max_position_pct(self) -> Decimal:
@@ -122,6 +153,29 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     schedule = raw.get("schedule", {})
     notification = raw.get("notification", {})
     information = raw.get("information", {})
+    valuation = raw.get("valuation")
+
+    if not isinstance(agent, dict):
+        raise ValueError("agent must be an object")
+    if "symbols" in agent:
+        raise ValueError("agent.symbols is ambiguous; use agent.strategy_symbols")
+    if "strategy_symbols" not in agent:
+        raise ValueError("strategy_symbols is required")
+    if not isinstance(valuation, dict):
+        raise ValueError("valuation section is required")
+    raw_assets = valuation.get("assets")
+    if not isinstance(raw_assets, list):
+        raise ValueError("valuation assets must be a list")
+    try:
+        valuation_assets = tuple(
+            ValuationAssetConfig(
+                symbol=str(item["symbol"]),
+                coin_id=str(item["coin_id"]),
+            )
+            for item in raw_assets
+        )
+    except (KeyError, TypeError) as exc:
+        raise ValueError("valuation assets must contain symbol and coin_id") from exc
 
     credential_keys = {
         "sendkey",
@@ -136,14 +190,14 @@ def load_agent_config(path: str | Path) -> AgentConfig:
         raise ValueError("notification credential values must come from the environment")
 
     config = AgentConfig(
-        rule_version=str(raw.get("rule_version", "advisor-v1")),
-        symbols=tuple(agent.get("symbols", ["BTC/USDT", "ETH/USDT"])),
+        rule_version=str(raw.get("rule_version", "advisor-v1.1")),
+        strategy_symbols=tuple(agent["strategy_symbols"]),
         intervals=tuple(agent.get("intervals", ["1h", "4h", "1d"])),
         report_interval_hours=int(agent.get("report_interval_hours", 24)),
         timezone_offset=int(agent.get("timezone_offset", 8)),
         portfolio=PortfolioPolicyConfig(
-            max_position_pct=_decimal(portfolio, "max_position_pct", "0.25"),
-            max_total_crypto_pct=_decimal(portfolio, "max_total_crypto_pct", "0.50"),
+            max_position_pct=_decimal(portfolio, "max_position_pct", "0.35"),
+            max_total_crypto_pct=_decimal(portfolio, "max_total_crypto_pct", "0.60"),
         ),
         market_state=MarketStateConfig(
             donchian_window_1h=int(market.get("donchian_window_1h", 20)),
@@ -168,8 +222,8 @@ def load_agent_config(path: str | Path) -> AgentConfig:
             cooldown_after_loss_bars=int(signal.get("cooldown_after_loss_bars", 72)),
         ),
         risk=AdvisorRiskConfig(
-            max_daily_drawdown_pct=_decimal(risk, "max_daily_drawdown_pct", "0.02"),
-            max_total_drawdown_pct=_decimal(risk, "max_total_drawdown_pct", "0.08"),
+            max_daily_drawdown_pct=_decimal(risk, "max_daily_drawdown_pct", "0.05"),
+            max_total_drawdown_pct=_decimal(risk, "max_total_drawdown_pct", "0.10"),
             max_return_correlation=_decimal(risk, "max_return_correlation", "0.85"),
         ),
         data_quality=DataQualityConfig(
@@ -188,6 +242,10 @@ def load_agent_config(path: str | Path) -> AgentConfig:
             max_cross_source_deviation_pct=_decimal(
                 quality, "max_cross_source_deviation_pct", "0.02"
             ),
+        ),
+        valuation=ValuationConfig(
+            assets=valuation_assets,
+            max_quote_age_minutes=int(valuation.get("max_quote_age_minutes", 30)),
         ),
         schedule=ScheduleConfig(
             timezone=str(schedule.get("timezone", "Asia/Shanghai")),
@@ -211,8 +269,39 @@ def load_agent_config(path: str | Path) -> AgentConfig:
     )
     if config.portfolio.max_total_crypto_pct < config.portfolio.max_position_pct:
         raise ValueError("max_total_crypto_pct must be >= max_position_pct")
-    if set(config.symbols) != {"BTC/USDT", "ETH/USDT"}:
-        raise ValueError("symbols must contain exactly BTC/USDT and ETH/USDT")
+    if set(config.strategy_symbols) != {"BTC/USDT", "ETH/USDT"}:
+        raise ValueError(
+            "strategy_symbols must contain exactly BTC/USDT and ETH/USDT"
+        )
+    valuation_symbols = [asset.symbol for asset in config.valuation.assets]
+    valuation_ids = [asset.coin_id for asset in config.valuation.assets]
+    if set(valuation_symbols) & set(config.strategy_symbols):
+        raise ValueError("valuation assets must not duplicate strategy symbols")
+    if len(valuation_symbols) != len(set(valuation_symbols)):
+        raise ValueError("valuation asset symbols must be unique")
+    if len(valuation_ids) != len(set(valuation_ids)):
+        raise ValueError("valuation coin IDs must be unique")
+    if any(not symbol.endswith("/USDT") for symbol in valuation_symbols):
+        raise ValueError("valuation assets must use USDT quote currency")
+    if any(not coin_id.strip() for coin_id in valuation_ids):
+        raise ValueError("valuation coin IDs must be non-empty")
+    expected_valuation = {
+        "HYPE/USDT": "hyperliquid",
+        "AAVE/USDT": "aave",
+        "SUI/USDT": "sui",
+        "SOL/USDT": "solana",
+        "ORDI/USDT": "ordinals",
+        "FET/USDT": "fetch-ai",
+        "TRUMP/USDT": "official-trump",
+    }
+    if {
+        asset.symbol: asset.coin_id for asset in config.valuation.assets
+    } != expected_valuation:
+        raise ValueError(
+            "valuation assets must match the approved identity whitelist"
+        )
+    if config.valuation.max_quote_age_minutes != 30:
+        raise ValueError("valuation max_quote_age_minutes must be 30")
     if set(config.intervals) != {"1h", "4h", "1d"}:
         raise ValueError("intervals must contain exactly 1h, 4h, and 1d")
     for value in (
