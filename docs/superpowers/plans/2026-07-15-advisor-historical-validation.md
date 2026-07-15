@@ -599,7 +599,7 @@ git commit -m "feat: add causal advisor history views"
 - Create: `crypto_quant/advisor_validation/simulation.py`
 - Create: `tests/test_advisor_validation_simulation.py`
 
-- [ ] **Step 1: Write failing fill and accounting tests**
+- [x] **Step 1: Write failing fill and accounting tests**
 
 Cover:
 
@@ -631,7 +631,7 @@ def test_buy_uses_next_hour_open_with_adverse_costs() -> None:
     assert result.state.cash >= 0
 ```
 
-- [ ] **Step 2: Run the focused tests and confirm RED**
+- [x] **Step 2: Run the focused tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_simulation.py -q
@@ -639,7 +639,7 @@ def test_buy_uses_next_hour_open_with_adverse_costs() -> None:
 
 Expected: missing `simulation` module/API failures.
 
-- [ ] **Step 3: Implement immutable ledger records and portfolio state**
+- [x] **Step 3: Implement immutable ledger records and portfolio state**
 
 Define:
 
@@ -677,13 +677,13 @@ class ResearchPortfolio:
 
 `rebalance` computes current NAV at eligible open prices, clips structurally invalid targets to hard limits while recording a validation failure, executes all sells, then funds buys. If cash is short, multiply all buy notionals by one deterministic factor that includes fees; do not favor BTC or ETH.
 
-- [ ] **Step 4: Implement NAV, drawdown, turnover, and audit counters**
+- [x] **Step 4: Implement NAV, drawdown, turnover, and audit counters**
 
 Mark the portfolio at every decision `T` using the latest completed 1h closes visible at `T`. Maintain a decision-time risk path: maximum drawdown uses the running peak of all decision marks, and daily drawdown uses the first decision mark on the current Asia/Shanghai calendar date. Feed those values into `DecisionPortfolioState`. Separately record `NavPoint(timestamp, nav, cash, allocations, drawdown_pct, market_states)` at 08:00 Asia/Shanghai for performance metrics.
 
 Turnover is total absolute executed notional divided by contemporaneous NAV. Separate fee and slippage costs. Buys update weighted-average cost with adverse fill price and fees; sells append timestamped realized PnL equal to net proceeds minus released average cost. Count advice evaluations, allocation changes, skipped fills, attempted degraded-state increases, blocked degraded-state increases, and any unsafe increase that actually reaches a fill. The safety gate is based on the last count being zero; successfully blocked attempts are evidence that the veto worked and must not fail the gate.
 
-- [ ] **Step 5: Run simulator and causality regressions**
+- [x] **Step 5: Run simulator and causality regressions**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_simulation.py tests/test_advisor_validation_causality.py -q
@@ -691,7 +691,7 @@ Turnover is total absolute executed notional divided by contemporaneous NAV. Sep
 
 Expected: all tests pass.
 
-- [ ] **Step 6: Commit Task 6**
+- [x] **Step 6: Commit Task 6**
 
 ```bash
 git add crypto_quant/advisor_validation/simulation.py tests/test_advisor_validation_simulation.py
