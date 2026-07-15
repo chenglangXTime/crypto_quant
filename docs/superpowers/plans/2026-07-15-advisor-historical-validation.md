@@ -416,7 +416,7 @@ git commit -m "feat: add immutable advisor validation datasets"
 - Modify: `crypto_quant/advisor_validation/history_data.py`
 - Create: `tests/test_advisor_validation_history_fetch.py`
 
-- [ ] **Step 1: Write failing pagination, cutoff, retry, and interruption tests**
+- [x] **Step 1: Write failing pagination, cutoff, retry, and interruption tests**
 
 Use an injected fake JSON client. Assert:
 
@@ -445,7 +445,7 @@ async def test_fetcher_excludes_incomplete_latest_day(tmp_path: Path) -> None:
     )
 ```
 
-- [ ] **Step 2: Run the focused tests and confirm RED**
+- [x] **Step 2: Run the focused tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_history_fetch.py -q
@@ -453,7 +453,7 @@ async def test_fetcher_excludes_incomplete_latest_day(tmp_path: Path) -> None:
 
 Expected: failures for missing historical source and fetcher.
 
-- [ ] **Step 3: Implement the public historical source**
+- [x] **Step 3: Implement the public historical source**
 
 Add `BinanceHistoricalKlineSource` backed by `crypto_quant.data.rest.HttpJsonClient`. Build query strings with `urllib.parse.urlencode`, parse Binance array indices 0-5 into `KlineData`, normalize open timestamps to aware UTC, and set `exchange="BINANCE_DATA"`.
 
@@ -484,11 +484,11 @@ class BinanceHistoricalKlineSource:
 
 Catch transport/parser exceptions only at the boundary and raise `ValidationError(DataFailureCode.DOWNLOAD_FAILED, {"symbol": symbol, "page": page_number})` without preserving the URL or exception text in public output.
 
-- [ ] **Step 4: Implement bounded acquisition and yearly partitioning**
+- [x] **Step 4: Implement bounded acquisition and yearly partitioning**
 
 `HistoricalDatasetFetcher.fetch(start, end, now)` must fetch both symbols in stable order, validate every page, deduplicate identical boundary rows, reject conflicting duplicates, split rows by UTC open year, and call `DatasetStore.promote` only after both full symbol ranges pass validation. Use exactly three attempts per page with injected delays `(0, 1, 2)` seconds in production and `(0, 0, 0)` in tests.
 
-- [ ] **Step 5: Run acquisition regressions**
+- [x] **Step 5: Run acquisition regressions**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_history_fetch.py tests/test_advisor_validation_history_data.py -q
@@ -496,7 +496,7 @@ Catch transport/parser exceptions only at the boundary and raise `ValidationErro
 
 Expected: all tests pass; no network call occurs in tests.
 
-- [ ] **Step 6: Commit Task 4**
+- [x] **Step 6: Commit Task 4**
 
 ```bash
 git add crypto_quant/advisor_validation/history_data.py tests/test_advisor_validation_history_fetch.py

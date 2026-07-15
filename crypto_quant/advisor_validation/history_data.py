@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlencode
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from crypto_quant.advisor_validation.contracts import STRATEGY_SYMBOLS
 from crypto_quant.advisor_validation.errors import (
@@ -18,10 +22,12 @@ from crypto_quant.advisor_validation.errors import (
     ValidationError,
 )
 from crypto_quant.data.models import KlineData
+from crypto_quant.data.rest import HttpJsonClient
 
 
 DATASET_SCHEMA_VERSION = "advisor-validation-dataset-v1"
 _ONE_HOUR = timedelta(hours=1)
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +103,195 @@ class HistoricalDataset:
 class _PreparedPartition:
     manifest: PartitionManifest
     content: bytes
+
+
+class HistoricalKlineSource(Protocol):
+    """Public paginated 1h history interface used by acquisition."""
+
+    async def fetch_page(
+        self,
+        *,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        limit: int = 1000,
+    ) -> tuple[KlineData, ...]: ...
+
+
+class JsonClient(Protocol):
+    """Minimal async JSON client accepted by the public source."""
+
+    async def get_json(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+    ) -> object: ...
+
+
+class BinanceHistoricalKlineSource:
+    """Official public Binance spot 1h K-line source with no credentials."""
+
+    BASE_URL = "https://data-api.binance.vision"
+
+    def __init__(self, *, client: JsonClient | None = None) -> None:
+        self.client = client or HttpJsonClient()
+
+    async def fetch_page(
+        self,
+        *,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        limit: int = 1000,
+    ) -> tuple[KlineData, ...]:
+        query = urlencode(
+            {
+                "symbol": symbol.replace("/", ""),
+                "interval": "1h",
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "limit": limit,
+            }
+        )
+        try:
+            payload = await self.client.get_json(
+                f"{self.BASE_URL}/api/v3/klines?{query}"
+            )
+            return _parse_public_klines(payload, symbol=symbol)
+        except ValidationError:
+            raise
+        except Exception as exc:
+            raise ValidationError(
+                DataFailureCode.DOWNLOAD_FAILED,
+                {"symbol": symbol},
+            ) from exc
+
+
+class HistoricalDatasetFetcher:
+    """Bounded public acquisition that promotes only complete validated data."""
+
+    def __init__(
+        self,
+        source: HistoricalKlineSource,
+        store: "DatasetStore",
+        *,
+        retry_delays: tuple[float, ...] = (0, 1, 2),
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if len(retry_delays) != 3:
+            raise ValueError("historical acquisition requires exactly three attempts")
+        self.source = source
+        self.store = store
+        self.retry_delays = retry_delays
+        self.sleep = sleep
+
+    async def fetch(
+        self,
+        *,
+        start: date,
+        end: date | str,
+        now: datetime | None = None,
+    ) -> HistoricalDataset:
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+        scored_start = _shanghai_midnight(start)
+        cutoff = (
+            _shanghai_midnight(current.astimezone(_SHANGHAI).date())
+            if end == "latest"
+            else _shanghai_midnight(end)
+            if isinstance(end, date)
+            else None
+        )
+        if cutoff is None or scored_start >= cutoff:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+
+        bars_by_symbol: dict[str, tuple[KlineData, ...]] = {}
+        for symbol in STRATEGY_SYMBOLS:
+            bars_by_symbol[symbol] = await self._fetch_symbol(
+                symbol=symbol,
+                scored_start=scored_start,
+                cutoff=cutoff,
+            )
+        return self.store.promote(
+            DatasetCandidate(
+                source="BINANCE_DATA",
+                retrieved_at=current.astimezone(timezone.utc),
+                scored_start=scored_start,
+                cutoff=cutoff,
+                bars_by_symbol=bars_by_symbol,
+            )
+        )
+
+    async def _fetch_symbol(
+        self,
+        *,
+        symbol: str,
+        scored_start: datetime,
+        cutoff: datetime,
+    ) -> tuple[KlineData, ...]:
+        cursor = scored_start
+        end_ms = int((cutoff - timedelta(milliseconds=1)).timestamp() * 1000)
+        collected: dict[datetime, KlineData] = {}
+        page_number = 0
+        while cursor < cutoff:
+            page_number += 1
+            page = await self._fetch_with_retries(
+                symbol=symbol,
+                start_ms=int(cursor.timestamp() * 1000),
+                end_ms=end_ms,
+                page_number=page_number,
+            )
+            eligible = tuple(
+                row
+                for row in page
+                if row.timestamp >= scored_start
+                and row.timestamp + _ONE_HOUR <= cutoff
+            )
+            if not eligible:
+                break
+            for row in eligible:
+                existing = collected.get(row.timestamp)
+                if existing is not None and existing != row:
+                    raise ValidationError(
+                        DataFailureCode.CONFLICTING_DUPLICATE,
+                        {"symbol": symbol},
+                    )
+                collected[row.timestamp] = row
+            next_cursor = max(row.timestamp for row in eligible) + _ONE_HOUR
+            if next_cursor <= cursor:
+                raise ValidationError(
+                    DataFailureCode.DOWNLOAD_FAILED,
+                    {"symbol": symbol, "page": page_number},
+                )
+            cursor = next_cursor
+        return tuple(collected[timestamp] for timestamp in sorted(collected))
+
+    async def _fetch_with_retries(
+        self,
+        *,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        page_number: int,
+    ) -> tuple[KlineData, ...]:
+        for attempt, delay in enumerate(self.retry_delays, start=1):
+            if delay:
+                await self.sleep(delay)
+            try:
+                return await self.source.fetch_page(
+                    symbol=symbol,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    limit=1000,
+                )
+            except Exception as exc:
+                if attempt == len(self.retry_delays):
+                    raise ValidationError(
+                        DataFailureCode.DOWNLOAD_FAILED,
+                        {"symbol": symbol, "page": page_number},
+                    ) from exc
+        raise AssertionError("unreachable retry state")
 
 
 class DatasetStore:
@@ -279,6 +474,48 @@ def _prepare_candidate(candidate: DatasetCandidate) -> tuple[_PreparedPartition,
             )
             prepared.append(_PreparedPartition(manifest, content))
     return tuple(sorted(prepared, key=lambda item: item.manifest.path))
+
+
+def _parse_public_klines(payload: object, *, symbol: str) -> tuple[KlineData, ...]:
+    if not isinstance(payload, list):
+        raise ValidationError(
+            DataFailureCode.DOWNLOAD_FAILED,
+            {"symbol": symbol},
+        )
+    rows: list[KlineData] = []
+    try:
+        for raw in payload:
+            if not isinstance(raw, list) or len(raw) < 6:
+                raise ValueError("malformed public kline")
+            timestamp_ms = int(raw[0])
+            rows.append(
+                KlineData(
+                    timestamp=datetime.fromtimestamp(
+                        timestamp_ms / 1000,
+                        tz=timezone.utc,
+                    ),
+                    symbol=symbol,
+                    exchange="BINANCE_DATA",
+                    interval="1h",
+                    open=Decimal(str(raw[1])),
+                    high=Decimal(str(raw[2])),
+                    low=Decimal(str(raw[3])),
+                    close=Decimal(str(raw[4])),
+                    volume=Decimal(str(raw[5])),
+                )
+            )
+    except (IndexError, TypeError, ValueError, ArithmeticError) as exc:
+        raise ValidationError(
+            DataFailureCode.DOWNLOAD_FAILED,
+            {"symbol": symbol},
+        ) from exc
+    return tuple(rows)
+
+
+def _shanghai_midnight(value: date) -> datetime:
+    return datetime.combine(value, time.min, tzinfo=_SHANGHAI).astimezone(
+        timezone.utc
+    )
 
 
 def _validate_symbol_rows(
