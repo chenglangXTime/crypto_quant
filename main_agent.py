@@ -34,6 +34,7 @@ def non_negative_decimal(value: str) -> Decimal:
 def brief_to_dict(brief: DailyBrief) -> dict[str, Any]:
     """Convert a daily brief without dropping any action-contract fields."""
     portfolio = brief.portfolio_section
+    valuation_available = portfolio.valuation_status == "available"
     return {
         "analysis_run_id": brief.analysis_run_id,
         "rule_version": brief.rule_version,
@@ -85,20 +86,74 @@ def brief_to_dict(brief: DailyBrief) -> dict[str, Any]:
             "valuation_status": portfolio.valuation_status,
             "snapshot_recorded": portfolio.snapshot_recorded,
             "total_nav": (
-                str(portfolio.total_nav)
-                if portfolio.valuation_status == "available"
-                else None
+                str(portfolio.total_nav) if valuation_available else None
             ),
             "cash_ratio": (
-                str(portfolio.cash_ratio)
-                if portfolio.valuation_status == "available"
-                else None
+                str(portfolio.cash_ratio) if valuation_available else None
             ),
             "crypto_ratio": (
-                str(portfolio.crypto_ratio)
-                if portfolio.valuation_status == "available"
+                str(portfolio.crypto_ratio) if valuation_available else None
+            ),
+            "strategy_ratio": (
+                str(portfolio.strategy_ratio) if valuation_available else None
+            ),
+            "valuation_only_ratio": (
+                str(portfolio.valuation_only_ratio)
+                if valuation_available
                 else None
             ),
+            "total_unrealized_pnl": (
+                str(portfolio.total_unrealized_pnl)
+                if valuation_available
+                else None
+            ),
+            "total_realized_pnl": str(portfolio.total_realized_pnl),
+            "max_drawdown_pct": str(portfolio.max_drawdown_pct),
+            "daily_drawdown_pct": str(portfolio.daily_drawdown_pct),
+            "days_since_high": portfolio.days_since_high,
+            "position_count": portfolio.position_count,
+            "portfolio_issue_symbols": list(portfolio.portfolio_issue_symbols),
+            "total_crypto_limit_exceeded": (
+                portfolio.total_crypto_limit_exceeded
+            ),
+            "strategy_limit_symbols": list(portfolio.strategy_limit_symbols),
+            "positions": [
+                {
+                    "symbol": item.symbol,
+                    "role": item.role,
+                    "quantity": str(item.quantity),
+                    "avg_entry_price": str(item.avg_entry_price),
+                    "current_price": (
+                        str(item.current_price)
+                        if item.current_price is not None
+                        else None
+                    ),
+                    "market_value": (
+                        str(item.market_value)
+                        if item.market_value is not None
+                        else None
+                    ),
+                    "cost_basis": str(item.cost_basis),
+                    "unrealized_pnl": (
+                        str(item.unrealized_pnl)
+                        if item.unrealized_pnl is not None
+                        else None
+                    ),
+                    "position_pct": (
+                        str(item.position_pct)
+                        if item.position_pct is not None
+                        else None
+                    ),
+                    "quote_quality": item.quote_quality,
+                    "quote_sources": list(item.quote_sources),
+                    "quote_timestamp": (
+                        item.quote_timestamp.isoformat()
+                        if item.quote_timestamp is not None
+                        else None
+                    ),
+                }
+                for item in portfolio.positions
+            ],
         },
         "action_summary": brief.action_summary,
     }
@@ -126,13 +181,13 @@ def build_parser() -> argparse.ArgumentParser:
     pos_sub = pos_parser.add_subparsers(dest="pos_cmd", required=True)
 
     add_pos = pos_sub.add_parser("add", help="Add/update a position")
-    add_pos.add_argument("symbol", choices=SUPPORTED_SYMBOLS)
+    add_pos.add_argument("symbol")
     add_pos.add_argument("quantity", type=non_negative_decimal)
     add_pos.add_argument("avg_price", type=non_negative_decimal)
     add_pos.add_argument("--notes", default="")
 
     rm_pos = pos_sub.add_parser("remove", help="Remove a position")
-    rm_pos.add_argument("symbol", choices=SUPPORTED_SYMBOLS)
+    rm_pos.add_argument("symbol")
 
     pos_sub.add_parser("list", help="List all positions")
 
@@ -140,6 +195,15 @@ def build_parser() -> argparse.ArgumentParser:
     cash_parser = subparsers.add_parser("cash", help="Set cash balance")
     cash_parser.add_argument("amount", type=non_negative_decimal)
     cash_parser.add_argument("--currency", choices=["USDT"], default="USDT")
+
+    profile_parser = subparsers.add_parser(
+        "profile", help="Manage local profile facts"
+    )
+    profile_sub = profile_parser.add_subparsers(dest="profile_cmd", required=True)
+    profile_set = profile_sub.add_parser("set", help="Set retrospective profile facts")
+    profile_set.add_argument("lifetime_invested", type=non_negative_decimal)
+    profile_set.add_argument("lifetime_peak", type=non_negative_decimal)
+    profile_sub.add_parser("show", help="Show retrospective profile facts")
 
     scheduled_parser = subparsers.add_parser(
         "scheduled", help="Run one launchd-friendly scheduled cycle"
@@ -194,6 +258,12 @@ async def run_check(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> 
 
 def run_position(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> dict[str, Any]:
     """Manage positions."""
+    if (
+        args.pos_cmd in {"add", "remove"}
+        and args.symbol not in agent.config.allowed_position_symbols
+    ):
+        raise ValueError(f"unsupported portfolio symbol: {args.symbol}")
+
     if args.pos_cmd == "add":
         agent.update_manual_position(
             args.symbol,
@@ -220,12 +290,36 @@ def run_position(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> dic
         print("📋 Current Positions:")
         print("-" * 60)
         for sym, pos in positions.items():
-            print(f"  {sym}: {pos.quantity} @ {pos.avg_entry_price} (entry: {pos.entry_date.date()})")
+            entry_date = pos.entry_date.date().isoformat() if pos.entry_date else "unknown"
+            role = (
+                "strategy"
+                if sym in agent.config.strategy_symbols
+                else "valuation_only"
+            )
+            print(
+                f"  {sym} [{role}]: {pos.quantity} @ {pos.avg_entry_price} "
+                f"(entry: {entry_date})"
+            )
         print(f"\n💰 Cash: {agent.portfolio.cash} {agent.portfolio.quote_currency}")
-        return {"positions": {sym: {
-            "quantity": str(pos.quantity),
-            "avg_price": str(pos.avg_entry_price),
-        } for sym, pos in positions.items()}}
+        return {
+            "positions": {
+                sym: {
+                    "quantity": str(pos.quantity),
+                    "avg_price": str(pos.avg_entry_price),
+                    "entry_date": (
+                        pos.entry_date.date().isoformat()
+                        if pos.entry_date
+                        else None
+                    ),
+                    "role": (
+                        "strategy"
+                        if sym in agent.config.strategy_symbols
+                        else "valuation_only"
+                    ),
+                }
+                for sym, pos in positions.items()
+            }
+        }
 
     return {}
 
@@ -235,6 +329,31 @@ def run_cash(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> dict[st
     agent.set_cash_balance(args.amount)
     print(f"✅ Cash balance set: {args.amount} {args.currency}")
     return {"cash": args.amount, "currency": args.currency}
+
+
+def run_profile(agent: InvestmentAdvisorAgent, args: argparse.Namespace) -> dict[str, Any]:
+    """Manage retrospective profile facts without changing NAV history."""
+    if args.profile_cmd == "set":
+        agent.portfolio.set_profile(
+            lifetime_invested=args.lifetime_invested,
+            lifetime_peak=args.lifetime_peak,
+        )
+
+    profile = agent.portfolio.profile
+    payload = {
+        "lifetime_invested": (
+            str(profile.lifetime_invested)
+            if profile.lifetime_invested is not None
+            else None
+        ),
+        "lifetime_peak": (
+            str(profile.lifetime_peak)
+            if profile.lifetime_peak is not None
+            else None
+        ),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return payload
 
 
 async def run_scheduled(
@@ -289,6 +408,8 @@ async def main_async() -> dict[str, Any]:
         result = run_position(agent, args)
     elif args.command == "cash":
         result = run_cash(agent, args)
+    elif args.command == "profile":
+        result = run_profile(agent, args)
     elif args.command == "scheduled":
         result = await run_scheduled(agent, args, config, state_dir)
     else:

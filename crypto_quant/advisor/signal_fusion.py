@@ -97,7 +97,8 @@ class SignalFusionEngine:
         Returns:
             Trading advice with full explanation.
         """
-        if market_state.state == MarketState.INSUFFICIENT_DATA:
+        state: object = market_state.state
+        if state == MarketState.INSUFFICIENT_DATA:
             return TradingAdvice(
                 symbol=symbol,
                 action=AdviceAction.NO_DATA,
@@ -116,11 +117,11 @@ class SignalFusionEngine:
             return self._cooldown_advice(symbol, current_position_pct, market_state)
 
         # Check high volatility - always reduce/exposure caution
-        if market_state.state == MarketState.HIGH_VOLATILITY:
+        if state == MarketState.HIGH_VOLATILITY:
             return self._high_volatility_advice(symbol, current_position_pct, market_state)
 
         # Route by market state
-        if market_state.state == MarketState.UPTREND:
+        if state == MarketState.UPTREND:
             if market_state.confidence < self.trend_follow_min_confidence:
                 return TradingAdvice(
                     symbol=symbol,
@@ -139,10 +140,10 @@ class SignalFusionEngine:
                 )
             return self._uptrend_advice(symbol, current_position_pct, market_state, bars_1h, bars_4h)
 
-        if market_state.state == MarketState.DOWNTREND:
+        if state == MarketState.DOWNTREND:
             return self._downtrend_advice(symbol, current_position_pct, market_state)
 
-        if market_state.state == MarketState.CONSOLIDATION:
+        if state == MarketState.CONSOLIDATION:
             return self._consolidation_advice(symbol, current_position_pct, market_state, bars_1h, bars_4h)
 
         # Fallback

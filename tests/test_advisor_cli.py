@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from main_agent import brief_to_dict, build_parser, run_brief
+import main_agent
+from main_agent import brief_to_dict, build_parser, run_brief, run_position
 
 
 def _fixed_brief() -> SimpleNamespace:
@@ -31,12 +32,28 @@ def _fixed_brief() -> SimpleNamespace:
         quality_by_interval={"1h": "good", "4h": "good", "1d": "good"},
         source_timestamps={"1h": timestamp, "4h": timestamp, "1d": timestamp},
     )
+    eth = SimpleNamespace(**vars(symbol))
+    eth.symbol = "ETH/USDT"
+    position = SimpleNamespace(
+        symbol="HYPE/USDT",
+        role="valuation_only",
+        quantity=Decimal("20"),
+        avg_entry_price=Decimal("70"),
+        current_price=Decimal("63.6"),
+        market_value=Decimal("1272"),
+        cost_basis=Decimal("1400"),
+        unrealized_pnl=Decimal("-128"),
+        position_pct=Decimal("0.01272"),
+        quote_quality="single_source",
+        quote_sources=("COINGECKO",),
+        quote_timestamp=timestamp,
+    )
     return SimpleNamespace(
         analysis_run_id="run-1",
         rule_version="advisor-v1",
         timestamp=timestamp,
         market_summary="中性",
-        symbol_sections=[symbol],
+        symbol_sections=[symbol, eth],
         risk_section=SimpleNamespace(
             overall_risk_level="moderate",
             active_warnings=[],
@@ -48,6 +65,18 @@ def _fixed_brief() -> SimpleNamespace:
             total_nav=Decimal("100000"),
             cash_ratio=Decimal("0.90"),
             crypto_ratio=Decimal("0.10"),
+            strategy_ratio=Decimal("0.08728"),
+            valuation_only_ratio=Decimal("0.01272"),
+            total_unrealized_pnl=Decimal("-128"),
+            total_realized_pnl=Decimal("0"),
+            max_drawdown_pct=Decimal("0.03"),
+            daily_drawdown_pct=Decimal("0.01"),
+            days_since_high=2,
+            position_count=1,
+            positions=(position,),
+            portfolio_issue_symbols=("HYPE/USDT",),
+            total_crypto_limit_exceeded=False,
+            strategy_limit_symbols=(),
         ),
         action_summary="保持观望",
     )
@@ -69,6 +98,11 @@ def test_brief_to_dict_preserves_action_contract() -> None:
     }
     assert payload["portfolio"]["valuation_status"] == "available"
     assert payload["portfolio"]["total_nav"] == "100000"
+    assert payload["portfolio"]["strategy_ratio"] == "0.08728"
+    assert payload["portfolio"]["valuation_only_ratio"] == "0.01272"
+    assert payload["portfolio"]["portfolio_issue_symbols"] == ["HYPE/USDT"]
+    assert payload["portfolio"]["total_crypto_limit_exceeded"] is False
+    assert payload["portfolio"]["strategy_limit_symbols"] == []
 
 
 def test_brief_to_dict_uses_null_for_unavailable_held_position_ratios() -> None:
@@ -86,11 +120,171 @@ def test_brief_to_dict_uses_null_for_unavailable_held_position_ratios() -> None:
     assert payload["portfolio"]["total_nav"] is None
 
 
+def test_brief_json_contains_positions_but_alt_has_no_advice_fields() -> None:
+    payload = brief_to_dict(_fixed_brief())
+
+    assert {item["symbol"] for item in payload["symbols"]} == {
+        "BTC/USDT",
+        "ETH/USDT",
+    }
+    hype = next(
+        item
+        for item in payload["portfolio"]["positions"]
+        if item["symbol"] == "HYPE/USDT"
+    )
+    assert hype["role"] == "valuation_only"
+    assert {
+        "action",
+        "target_position_pct",
+        "confidence",
+        "trigger",
+        "market_state",
+        "reason",
+        "invalidation_conditions",
+    }.isdisjoint(hype)
+
+
+def test_check_rejects_valuation_only_asset() -> None:
+    parser = build_parser()
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["check", "HYPE/USDT"])
+
+
+def test_position_parser_accepts_symbol_then_runtime_whitelist_validates() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["position", "add", "HYPE/USDT", "20", "70"])
+
+    assert args.symbol == "HYPE/USDT"
+
+    calls: list[tuple[object, ...]] = []
+    agent = SimpleNamespace(
+        config=SimpleNamespace(
+            allowed_position_symbols=frozenset(
+                {"BTC/USDT", "ETH/USDT", "HYPE/USDT"}
+            )
+        ),
+        update_manual_position=lambda *_args: calls.append(_args),
+    )
+    assert run_position(agent, args) == {
+        "status": "added",
+        "symbol": "HYPE/USDT",
+    }
+    assert calls == [("HYPE/USDT", Decimal("20"), Decimal("70"))]
+
+    unknown_args = parser.parse_args(
+        ["position", "add", "UNKNOWN/USDT", "1", "1"]
+    )
+    agent.update_manual_position = lambda *_args: pytest.fail(
+        "position mutation must not run for an unconfigured symbol"
+    )
+    with pytest.raises(ValueError, match="unsupported portfolio symbol"):
+        run_position(agent, unknown_args)
+
+
+def test_position_remove_rejects_unconfigured_symbol_before_mutation() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["position", "remove", "UNKNOWN/USDT"])
+    agent = SimpleNamespace(
+        config=SimpleNamespace(
+            allowed_position_symbols=frozenset({"BTC/USDT", "ETH/USDT"})
+        ),
+        portfolio=SimpleNamespace(
+            remove_position=lambda _symbol: pytest.fail(
+                "position mutation must not run for an unconfigured symbol"
+            )
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unsupported portfolio symbol"):
+        run_position(agent, args)
+
+
+def test_profile_parser_accepts_confirmed_lifetime_values() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["profile", "set", "80000", "200000"])
+    show_args = parser.parse_args(["profile", "show"])
+
+    assert args.lifetime_invested == Decimal("80000")
+    assert args.lifetime_peak == Decimal("200000")
+    assert show_args.profile_cmd == "show"
+
+
+def test_profile_set_and_show_use_local_profile_facts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    profile = SimpleNamespace(lifetime_invested=None, lifetime_peak=None)
+
+    class FakePortfolio:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def set_profile(
+            self,
+            *,
+            lifetime_invested: Decimal,
+            lifetime_peak: Decimal,
+        ) -> None:
+            self.profile = SimpleNamespace(
+                lifetime_invested=lifetime_invested,
+                lifetime_peak=lifetime_peak,
+            )
+
+    agent = SimpleNamespace(portfolio=FakePortfolio())
+    set_args = SimpleNamespace(
+        profile_cmd="set",
+        lifetime_invested=Decimal("80000"),
+        lifetime_peak=Decimal("200000"),
+    )
+
+    assert main_agent.run_profile(agent, set_args) == {
+        "lifetime_invested": "80000",
+        "lifetime_peak": "200000",
+    }
+    assert main_agent.run_profile(
+        agent,
+        SimpleNamespace(profile_cmd="show"),
+    ) == {
+        "lifetime_invested": "80000",
+        "lifetime_peak": "200000",
+    }
+    assert "80000" in capsys.readouterr().out
+
+
+def test_position_list_handles_missing_entry_date(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    position = SimpleNamespace(
+        quantity=Decimal("20"),
+        avg_entry_price=Decimal("70"),
+        entry_date=None,
+    )
+    agent = SimpleNamespace(
+        config=SimpleNamespace(
+            allowed_position_symbols=frozenset({"HYPE/USDT"}),
+            strategy_symbols=("BTC/USDT", "ETH/USDT"),
+        ),
+        portfolio=SimpleNamespace(
+            manual_positions={"HYPE/USDT": position},
+            cash=Decimal("9000"),
+            quote_currency="USDT",
+        ),
+    )
+
+    result = run_position(agent, SimpleNamespace(pos_cmd="list"))
+
+    assert result["positions"]["HYPE/USDT"]["quantity"] == "20"
+    assert result["positions"]["HYPE/USDT"]["role"] == "valuation_only"
+    output = capsys.readouterr().out
+    assert "entry: unknown" in output
+    assert "valuation_only" in output
+
+
 @pytest.mark.parametrize(
     "argv",
     [
         ["check", "SOL/USDT"],
-        ["position", "add", "SOL/USDT", "1", "10"],
         ["position", "add", "BTC/USDT", "-1", "10"],
         ["position", "add", "BTC/USDT", "1", "-10"],
         ["cash", "-1"],

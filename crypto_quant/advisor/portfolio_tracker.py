@@ -486,6 +486,7 @@ class PortfolioTracker:
                     raise ValueError("position quantity must be finite and non-negative")
                 if not avg_entry_price.is_finite() or avg_entry_price < 0:
                     raise ValueError("entry price must be finite and non-negative")
+                entry_date: datetime | None
                 if version == 1:
                     legacy_time = self._aware_datetime(
                         position["entry_date"], "entry_date"

@@ -101,6 +101,20 @@ package itself declares them in `pyproject.toml`.
 > entered manually and stored locally. Every output is decision support for a
 > human to review, not an executable trade instruction.
 
+Strategy analysis and structured advice remain limited to `BTC/USDT` and
+`ETH/USDT`. The configured `HYPE/USDT`, `AAVE/USDT`, `SUI/USDT`, `SOL/USDT`,
+`ORDI/USDT`, `FET/USDT`, and `TRUMP/USDT` holdings use public point-in-time
+quotes only for NAV, allocation, profit/loss, drawdown, and portfolio-risk
+controls. These valuation-only assets never receive market-state analysis,
+target allocations, add/reduce actions, or action-change alerts.
+
+The personal risk policy caps BTC and ETH at 35% each and all non-USDT exposure
+at 60%. Asia/Shanghai daily drawdown of 5% or operational drawdown of 10%
+blocks risk increases. Quotes older than 30 minutes are stale; two fresh public
+sources differing by more than 2% are conflicted. If any non-zero holding lacks
+a usable mark, the advisor withholds current NAV and allocation percentages,
+does not record a NAV snapshot, and prohibits increased BTC/ETH exposure.
+
 Do not use `main_trader.py`, any live-order command, or private exchange
 credentials as part of the advisor workflow. The older trading workbench above
 is a separate subsystem and is not imported by `crypto_quant/advisor/` or
@@ -109,7 +123,10 @@ is a separate subsystem and is not imported by `crypto_quant/advisor/` or
 ```bash
 .venv/bin/python main_agent.py cash 100000
 .venv/bin/python main_agent.py position add BTC/USDT 0.25 60000
+.venv/bin/python main_agent.py position add HYPE/USDT 20 70
 .venv/bin/python main_agent.py position list
+.venv/bin/python main_agent.py profile set 80000 200000
+.venv/bin/python main_agent.py profile show
 .venv/bin/python main_agent.py check BTC/USDT
 .venv/bin/python main_agent.py brief --format markdown --output state/latest-brief.md
 .venv/bin/python main_agent.py brief --format json --output state/latest-brief.json
@@ -125,6 +142,10 @@ Phase 2 adds ServerChan delivery and deterministic change alerts. Credentials
 are read only from `SERVERCHAN_SENDKEY`; they are never accepted in
 `config/agent.yaml`, written to state, or included in notification audit logs.
 External news and macro sources remain disabled.
+
+`launchd` is the only supported recurring scheduler for the advisor. Do not
+install a cron or crontab entry; use the one-shot `scheduled` commands below for
+manual checks and the reviewed plist templates for recurrence.
 
 Run either one-shot mode manually before enabling `launchd`:
 
@@ -164,7 +185,10 @@ plutil -lint "$HOME/Library/LaunchAgents/com.crypto-advisor.events.plist"
 ```
 
 Supply the key to the GUI launchd session without placing it in a plist or
-shell history, then load the two jobs:
+shell history, then load the two jobs. The GUI launchd environment does not
+persist this value reliably across login or reboot, so repeat the interactive
+`launchctl setenv` step after each login or restart before relying on scheduled
+notifications:
 
 ```bash
 read -s "SERVERCHAN_SENDKEY?ServerChan SendKey: "
