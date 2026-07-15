@@ -192,7 +192,7 @@ git commit -m "refactor: extract pure advisor decision core"
 - Create: `tests/test_advisor_validation_contracts.py`
 - Create: `tests/test_advisor_validation_isolation.py`
 
-- [ ] **Step 1: Write failing contract and import-boundary tests**
+- [x] **Step 1: Write failing contract and import-boundary tests**
 
 Test frozen constants, scenario values, canonical serialization, undefined metrics, rejection of a non-`advisor-v1.1` or parameter-drifted config, and package imports:
 
@@ -226,7 +226,7 @@ def test_validation_refuses_parameter_drift() -> None:
 
 Also inspect string literals and assert the package does not name `advisor_portfolio.json`, `advisor_nav_history.json`, `advisor-alert-state.json`, or `advisor-notifications.jsonl`.
 
-- [ ] **Step 2: Run the focused tests and confirm RED**
+- [x] **Step 2: Run the focused tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_contracts.py tests/test_advisor_validation_isolation.py -q
@@ -234,7 +234,7 @@ Also inspect string literals and assert the package does not name `advisor_portf
 
 Expected: collection fails because the validation package does not exist.
 
-- [ ] **Step 3: Implement immutable contracts and stable failure codes**
+- [x] **Step 3: Implement immutable contracts and stable failure codes**
 
 Define these exact enums and value objects:
 
@@ -281,7 +281,7 @@ Implement `assert_frozen_config(config)` against the approved decision inputs: r
 
 `ValidationError` accepts a `DataFailureCode` and safe context fields only. Its public serialization returns `{ "error_code": code.value, "context": sorted_context }` and never includes `repr(exc)`, a URL, headers, or credentials.
 
-- [ ] **Step 4: Run contract and isolation tests**
+- [x] **Step 4: Run contract and isolation tests**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_contracts.py tests/test_advisor_validation_isolation.py -q
@@ -289,7 +289,7 @@ Implement `assert_frozen_config(config)` against the approved decision inputs: r
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add crypto_quant/advisor_validation tests/test_advisor_validation_contracts.py tests/test_advisor_validation_isolation.py
