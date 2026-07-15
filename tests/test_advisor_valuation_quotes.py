@@ -69,6 +69,7 @@ async def test_two_fresh_sources_within_two_percent_are_cross_checked() -> None:
         coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
         max_age=timedelta(minutes=30),
         max_deviation=Decimal("0.02"),
+        clock=lambda: NOW,
     )
 
     batch = await service.fetch(("HYPE/USDT",), as_of=NOW)
@@ -89,6 +90,7 @@ async def test_fresh_single_source_is_usable_and_auditable() -> None:
         coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
         max_age=timedelta(minutes=30),
         max_deviation=Decimal("0.02"),
+        clock=lambda: NOW,
     )
 
     quote = (await service.fetch(("HYPE/USDT",), as_of=NOW)).quotes["HYPE/USDT"]
@@ -127,6 +129,7 @@ def make_service(
         coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
         max_age=timedelta(minutes=30),
         max_deviation=Decimal("0.02"),
+        clock=lambda: NOW,
     )
 
 
@@ -169,6 +172,7 @@ async def test_reference_source_is_one_sorted_deduplicated_batch() -> None:
         coin_id_by_symbol={"HYPE/USDT": "hyperliquid", "AAVE/USDT": "aave"},
         max_age=timedelta(minutes=30),
         max_deviation=Decimal("0.02"),
+        clock=lambda: NOW,
     )
 
     batch = await service.fetch(
@@ -197,9 +201,69 @@ async def test_invalid_reference_timestamp_does_not_escape() -> None:
         coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
         max_age=timedelta(minutes=30),
         max_deviation=Decimal("0.02"),
+        clock=lambda: NOW,
     )
 
     quote = (await service.fetch(("HYPE/USDT",), as_of=NOW)).quotes["HYPE/USDT"]
 
     assert quote.quality is QuoteQuality.INVALID
     assert quote.issue_codes == ("exchange_unavailable", "invalid_timestamp")
+
+
+@pytest.mark.asyncio
+async def test_source_update_during_request_is_not_a_future_timestamp() -> None:
+    received_at = NOW + timedelta(seconds=10)
+    source_time = NOW + timedelta(seconds=5)
+    service = PublicValuationQuoteService(
+        exchange=FailingExchange(),
+        coingecko=FakeCoinGecko(
+            {
+                "hyperliquid": {
+                    "usd": 100,
+                    "last_updated_at": int(source_time.timestamp()),
+                }
+            }
+        ),
+        coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
+        max_age=timedelta(minutes=30),
+        max_deviation=Decimal("0.02"),
+        clock=lambda: received_at,
+    )
+
+    quote = (await service.fetch(("HYPE/USDT",), as_of=NOW)).quotes[
+        "HYPE/USDT"
+    ]
+
+    assert quote.quality is QuoteQuality.SINGLE_SOURCE
+    assert quote.source_timestamp == source_time
+    assert quote.retrieved_at == received_at
+    assert "future_timestamp" not in quote.issue_codes
+
+
+@pytest.mark.asyncio
+async def test_source_timestamp_after_retrieval_remains_invalid() -> None:
+    received_at = NOW + timedelta(seconds=10)
+    source_time = received_at + timedelta(seconds=1)
+    service = PublicValuationQuoteService(
+        exchange=FailingExchange(),
+        coingecko=FakeCoinGecko(
+            {
+                "hyperliquid": {
+                    "usd": 100,
+                    "last_updated_at": int(source_time.timestamp()),
+                }
+            }
+        ),
+        coin_id_by_symbol={"HYPE/USDT": "hyperliquid"},
+        max_age=timedelta(minutes=30),
+        max_deviation=Decimal("0.02"),
+        clock=lambda: received_at,
+    )
+
+    quote = (await service.fetch(("HYPE/USDT",), as_of=NOW)).quotes[
+        "HYPE/USDT"
+    ]
+
+    assert quote.quality is QuoteQuality.INVALID
+    assert quote.price is None
+    assert quote.issue_codes == ("exchange_unavailable", "future_timestamp")

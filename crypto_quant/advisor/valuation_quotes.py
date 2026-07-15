@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -86,12 +87,14 @@ class PublicValuationQuoteService:
         coin_id_by_symbol: dict[str, str],
         max_age: timedelta,
         max_deviation: Decimal,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.exchange = exchange
         self.coingecko = coingecko
         self.coin_id_by_symbol = dict(coin_id_by_symbol)
         self.max_age = max_age
         self.max_deviation = max_deviation
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     async def fetch(
         self,
@@ -118,12 +121,18 @@ class PublicValuationQuoteService:
             references = await self.coingecko.simple_price(coin_ids, "usd")
         except Exception:
             references = {}
+        retrieved_at = self.clock()
+        if retrieved_at.tzinfo is None or retrieved_at.utcoffset() is None:
+            raise ValueError("retrieval time must be timezone-aware")
+        normalized_retrieved_at = retrieved_at.astimezone(timezone.utc)
+        if normalized_retrieved_at < normalized_as_of:
+            raise ValueError("retrieval time must not precede as_of")
         quotes = {
             symbol: self._classify(
                 symbol=symbol,
                 exchange_result=exchange_result,
                 reference_row=references.get(self.coin_id_by_symbol[symbol]),
-                as_of=normalized_as_of,
+                retrieved_at=normalized_retrieved_at,
             )
             for symbol, exchange_result in zip(ordered, exchange_rows, strict=True)
         }
@@ -135,7 +144,7 @@ class PublicValuationQuoteService:
         value: object,
         source: str,
         timestamp: datetime | None,
-        as_of: datetime,
+        retrieved_at: datetime,
     ) -> tuple[Candidate | None, str | None]:
         try:
             price = Decimal(str(value))
@@ -146,9 +155,9 @@ class PublicValuationQuoteService:
         if timestamp is None or timestamp.tzinfo is None or timestamp.utcoffset() is None:
             return None, "invalid_timestamp"
         normalized = timestamp.astimezone(timezone.utc)
-        if normalized > as_of:
+        if normalized > retrieved_at:
             return None, "future_timestamp"
-        if as_of - normalized > self.max_age:
+        if retrieved_at - normalized > self.max_age:
             return None, "stale_quote"
         return (price, source, normalized), None
 
@@ -158,7 +167,7 @@ class PublicValuationQuoteService:
         symbol: str,
         exchange_result: MarketSnapshot | BaseException,
         reference_row: dict[str, Any] | None,
-        as_of: datetime,
+        retrieved_at: datetime,
     ) -> ValuationQuote:
         issues: list[str] = []
         exchange_candidate: Candidate | None = None
@@ -169,7 +178,7 @@ class PublicValuationQuoteService:
                 value=exchange_result.last_price,
                 source=exchange_result.exchange,
                 timestamp=exchange_result.timestamp,
-                as_of=as_of,
+                retrieved_at=retrieved_at,
             )
             if issue:
                 issues.append(issue)
@@ -191,7 +200,7 @@ class PublicValuationQuoteService:
                 value=reference_row.get("usd"),
                 source="COINGECKO",
                 timestamp=reference_time,
-                as_of=as_of,
+                retrieved_at=retrieved_at,
             )
             if issue:
                 issues.append(issue)
@@ -213,7 +222,7 @@ class PublicValuationQuoteService:
                     quality=QuoteQuality.CONFLICTED,
                     sources=sources,
                     source_timestamp=source_timestamp,
-                    retrieved_at=as_of,
+                    retrieved_at=retrieved_at,
                     issue_codes=tuple(
                         sorted({*issue_codes, "cross_source_conflict"})
                     ),
@@ -224,7 +233,7 @@ class PublicValuationQuoteService:
                 quality=QuoteQuality.CROSS_CHECKED,
                 sources=sources,
                 source_timestamp=source_timestamp,
-                retrieved_at=as_of,
+                retrieved_at=retrieved_at,
                 issue_codes=issue_codes,
             )
         if len(candidates) == 1:
@@ -235,7 +244,7 @@ class PublicValuationQuoteService:
                 quality=QuoteQuality.SINGLE_SOURCE,
                 sources=(source,),
                 source_timestamp=timestamp,
-                retrieved_at=as_of,
+                retrieved_at=retrieved_at,
                 issue_codes=issue_codes,
             )
 
@@ -254,6 +263,6 @@ class PublicValuationQuoteService:
             quality=quality,
             sources=(),
             source_timestamp=None,
-            retrieved_at=as_of,
+            retrieved_at=retrieved_at,
             issue_codes=issue_codes,
         )
