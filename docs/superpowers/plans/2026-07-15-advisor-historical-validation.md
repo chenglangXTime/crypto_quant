@@ -709,7 +709,7 @@ git commit -m "feat: simulate delayed advisor allocations"
 - Create: `tests/test_advisor_validation_benchmarks.py`
 - Create: `tests/test_advisor_validation_analytics.py`
 
-- [ ] **Step 1: Write failing benchmark schedule tests**
+- [x] **Step 1: Write failing benchmark schedule tests**
 
 Assert the same start NAV, valuation timestamps, delayed fills, and selected cost scenario are used for:
 
@@ -721,7 +721,7 @@ Assert the same start NAV, valuation timestamps, delayed fills, and selected cos
 
 Raw market references may exceed 60%; only benchmark code may set those targets. The risk-matched comparator must never exceed 60%.
 
-- [ ] **Step 2: Write failing metric and gate truth-table tests**
+- [x] **Step 2: Write failing metric and gate truth-table tests**
 
 Use hand-calculated NAV series for total return, annualized return, 365-day volatility, max drawdown, recovery duration, zero-risk-free Sharpe, Calmar, turnover, costs, and state attribution. Assert zero variance and zero drawdown produce `None` ratios rather than zero or infinity.
 
@@ -754,7 +754,7 @@ def test_mandatory_gate_truth_table(
     )).verdict is expected
 ```
 
-- [ ] **Step 3: Run benchmark/analytics tests and confirm RED**
+- [x] **Step 3: Run benchmark/analytics tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_benchmarks.py tests/test_advisor_validation_analytics.py -q
@@ -762,11 +762,11 @@ def test_mandatory_gate_truth_table(
 
 Expected: missing modules and APIs.
 
-- [ ] **Step 4: Implement benchmark allocation schedules**
+- [x] **Step 4: Implement benchmark allocation schedules**
 
 All benchmark functions return the same `AllocationDecision` used by `ResearchPortfolio`; they must not have a separate fill engine. Schedule monthly DCA tranches from the first eligible decision and quarterly rebalances from the first eligible decision in Jan/Apr/Jul/Oct.
 
-- [ ] **Step 5: Implement metrics and attribution**
+- [x] **Step 5: Implement metrics and attribution**
 
 Expose:
 
@@ -792,11 +792,11 @@ def compute_metrics(daily_nav: Sequence[NavPoint], fills: Sequence[SimulatedFill
 
 Sample daily NAV at exactly 08:00 Asia/Shanghai. Attribute time and return contribution by the existing `MarketState.value`; never invent new optimized regimes.
 
-- [ ] **Step 6: Implement the verdict contract**
+- [x] **Step 6: Implement the verdict contract**
 
 `evaluate_gates` returns six named `GateResult` entries and an overall verdict. Any dataset-integrity or causality failure bypasses performance gates and returns `INVALID_DATA`. Otherwise PASS requires all six gates exactly as approved. Evidence contains normalized metric names, values, window labels, and count fields.
 
-- [ ] **Step 7: Run all focused analytics tests**
+- [x] **Step 7: Run all focused analytics tests**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_benchmarks.py tests/test_advisor_validation_analytics.py tests/test_advisor_validation_simulation.py -q
@@ -804,7 +804,7 @@ Sample daily NAV at exactly 08:00 Asia/Shanghai. Attribute time and return contr
 
 Expected: all tests pass.
 
-- [ ] **Step 8: Commit Task 7**
+- [x] **Step 8: Commit Task 7**
 
 ```bash
 git add crypto_quant/advisor_validation/benchmarks.py crypto_quant/advisor_validation/analytics.py tests/test_advisor_validation_benchmarks.py tests/test_advisor_validation_analytics.py
