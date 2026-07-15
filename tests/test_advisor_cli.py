@@ -1,5 +1,7 @@
 import json
 import re
+import asyncio
+import hashlib
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -9,6 +11,160 @@ import pytest
 
 import main_agent
 from main_agent import brief_to_dict, build_parser, run_brief, run_position
+
+
+@pytest.mark.parametrize(
+    ("argv", "subcommand"),
+    [
+        (["validate", "fetch", "--from", "2019-01-01", "--to", "latest"], "fetch"),
+        (["validate", "run", "--dataset", "latest"], "run"),
+        (["validate", "show", "latest"], "show"),
+    ],
+)
+def test_validate_cli_parses_approved_commands(
+    argv: list[str],
+    subcommand: str,
+) -> None:
+    args = build_parser().parse_args(argv)
+
+    assert args.command == "validate"
+    assert args.validate_command == subcommand
+
+
+def test_validate_show_does_not_construct_live_or_replay_components(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import crypto_quant.advisor_validation.runner as validation_runner
+
+    runs = tmp_path / "advisor-validation" / "runs"
+    runs.mkdir(parents=True)
+    run_id = "a" * 64
+    payload = {
+        "schema_version": "advisor-validation-report-v1",
+        "validation_run_id": run_id,
+        "verdict": "FAIL",
+    }
+    (runs / f"{run_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    (runs / "latest.json").write_text(json.dumps({"validation_run_id": run_id}), encoding="utf-8")
+    monkeypatch.setattr(
+        main_agent,
+        "InvestmentAdvisorAgent",
+        lambda *args, **kwargs: pytest.fail("live agent must not be constructed"),
+    )
+    monkeypatch.setattr(
+        validation_runner,
+        "ValidationReplay",
+        lambda *args, **kwargs: pytest.fail("replay must not be constructed"),
+    )
+    monkeypatch.setattr(
+        validation_runner,
+        "BinanceHistoricalKlineSource",
+        lambda *args, **kwargs: pytest.fail("network client must not be constructed"),
+    )
+
+    result = asyncio.run(
+        main_agent.main_async(["--state-dir", str(tmp_path), "validate", "show", "latest"])
+    )
+
+    assert result["verdict"] in {"PASS", "FAIL", "INVALID_DATA"}
+
+
+@pytest.mark.parametrize("validate_command", ["fetch", "run"])
+def test_validation_commands_do_not_mutate_live_state(
+    tmp_path: Path,
+    monkeypatch,
+    validate_command: str,
+) -> None:
+    import crypto_quant.advisor_validation.runner as validation_runner
+
+    protected = (
+        "advisor_portfolio.json",
+        "advisor_nav_history.json",
+        "advisor-alert-state.json",
+        "advisor-runs.jsonl",
+    )
+    before: dict[str, tuple[str, int]] = {}
+    for name in protected:
+        path = tmp_path / name
+        path.write_bytes(f"sentinel:{name}".encode())
+        before[name] = (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+
+    monkeypatch.setattr(
+        main_agent,
+        "InvestmentAdvisorAgent",
+        lambda *args, **kwargs: pytest.fail("live agent must not be constructed"),
+    )
+    if validate_command == "fetch":
+        manifest = SimpleNamespace(
+            dataset_id="d" * 64,
+            cutoff=datetime(2026, 7, 15, tzinfo=timezone.utc),
+            partitions=(),
+        )
+
+        class FakeFetcher:
+            def __init__(self, source, store) -> None:
+                pass
+
+            async def fetch(self, **kwargs):
+                return SimpleNamespace(manifest=manifest)
+
+        monkeypatch.setattr(validation_runner, "HistoricalDatasetFetcher", FakeFetcher)
+        monkeypatch.setattr(validation_runner, "BinanceHistoricalKlineSource", object)
+        argv = [
+            "--state-dir",
+            str(tmp_path),
+            "validate",
+            "fetch",
+            "--from",
+            "2019-01-01",
+            "--to",
+            "latest",
+        ]
+    else:
+        replay_result = SimpleNamespace(
+            validation_run_id="a" * 64,
+            dataset_id="d" * 64,
+            verdict=SimpleNamespace(value="FAIL"),
+            integrity_failures=(),
+        )
+        monkeypatch.setattr(
+            validation_runner.DatasetStore,
+            "resolve",
+            lambda self, reference: object(),
+        )
+        monkeypatch.setattr(
+            validation_runner,
+            "ValidationReplay",
+            lambda config, dataset: SimpleNamespace(run=lambda: replay_result),
+        )
+        monkeypatch.setattr(
+            validation_runner.ValidationReportWriter,
+            "write",
+            lambda self, result: SimpleNamespace(
+                json_path=tmp_path / "validation.json",
+                markdown_path=tmp_path / "validation.md",
+            ),
+        )
+        argv = [
+            "--state-dir",
+            str(tmp_path),
+            "validate",
+            "run",
+            "--dataset",
+            "latest",
+        ]
+
+    asyncio.run(main_agent.main_async(argv))
+
+    after = {
+        name: (
+            hashlib.sha256((tmp_path / name).read_bytes()).hexdigest(),
+            (tmp_path / name).stat().st_mtime_ns,
+        )
+        for name in protected
+    }
+    assert after == before
 
 
 def _fixed_brief() -> SimpleNamespace:

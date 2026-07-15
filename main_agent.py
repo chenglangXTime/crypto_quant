@@ -6,10 +6,10 @@ import argparse
 import asyncio
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from crypto_quant.advisor import InvestmentAdvisorAgent
 from crypto_quant.advisor.alerting import AlertStateStore
@@ -18,6 +18,7 @@ from crypto_quant.advisor.config import AgentConfig, load_agent_config
 from crypto_quant.advisor.daily_brief import DailyBrief, DailyBriefGenerator
 from crypto_quant.advisor.notification import build_notification_sink
 from crypto_quant.advisor.scheduled_runner import ScheduledAdvisorRunner
+from crypto_quant.advisor_validation.runner import parse_validation_end, run_validate
 
 
 SUPPORTED_SYMBOLS = ("BTC/USDT", "ETH/USDT")
@@ -210,6 +211,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scheduled_parser.add_argument("mode", choices=["daily", "event"])
 
+    validation_parser = subparsers.add_parser(
+        "validate", help="Run isolated read-only historical validation"
+    )
+    validation_sub = validation_parser.add_subparsers(dest="validate_command", required=True)
+    fetch_validation = validation_sub.add_parser(
+        "fetch", help="Fetch immutable public validation history"
+    )
+    fetch_validation.add_argument(
+        "--from", dest="from_date", type=date.fromisoformat, required=True
+    )
+    fetch_validation.add_argument("--to", dest="to_date", type=parse_validation_end, required=True)
+    run_validation = validation_sub.add_parser(
+        "run", help="Run validation against an immutable dataset"
+    )
+    run_validation.add_argument("--dataset", required=True)
+    show_validation = validation_sub.add_parser(
+        "show", help="Show one existing local validation report"
+    )
+    show_validation.add_argument("reference")
+
     return parser
 
 
@@ -391,13 +412,16 @@ async def run_scheduled(
     return payload
 
 
-async def main_async() -> dict[str, Any]:
+async def main_async(argv: Sequence[str] | None = None) -> dict[str, Any]:
     """Async main entry."""
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     config: AgentConfig = load_agent_config(args.config)
     state_dir = Path(args.state_dir)
+    if args.command == "validate":
+        return await run_validate(args, config=config, state_dir=state_dir)
+
     agent = InvestmentAdvisorAgent(config, state_dir=state_dir)
 
     if args.command == "brief":
@@ -421,7 +445,9 @@ async def main_async() -> dict[str, Any]:
 
 def main() -> None:
     """CLI entry point."""
-    asyncio.run(main_async())
+    result = asyncio.run(main_async())
+    if result.get("verdict") == "INVALID_DATA":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

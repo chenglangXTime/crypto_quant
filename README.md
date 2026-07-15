@@ -136,6 +136,30 @@ Each successful daily brief appends one versioned audit event to
 `state/advisor-runs.jsonl`. Markdown and JSON reports include the analysis run
 ID and rule version so the final advice can be matched to its input summary.
 
+### Frozen Historical Validation (Read-Only)
+
+The `advisor-v1.1` validation path uses only public Binance BTC/USDT and
+ETH/USDT hourly data. It never reads private exchange credentials, manual
+positions, live NAV, alerts, or notification state, and it cannot place an
+order. Run only these approved commands:
+
+```bash
+.venv/bin/python main_agent.py validate fetch --from 2019-01-01 --to latest
+.venv/bin/python main_agent.py validate run --dataset latest
+.venv/bin/python main_agent.py validate show latest
+```
+
+Immutable datasets are cached under `state/advisor-validation/datasets/` and
+canonical JSON/Markdown evidence is written under
+`state/advisor-validation/runs/`. The first fetch can download more than seven
+years of hourly BTC and ETH history, so allow for network time and disk space.
+
+`PASS` means all six frozen acceptance gates passed; `FAIL` is a valid completed
+run with one or more failed gates; `INVALID_DATA` means integrity, causality, or
+operational evidence was insufficient. Historical results do not guarantee
+future performance. Costs are modeled, no parameter optimization occurs, and
+the artifacts are research evidence rather than execution instructions.
+
 ### Phase 2: Scheduled Read-Only Notifications
 
 Phase 2 adds ServerChan delivery and deterministic change alerts. Credentials
