@@ -107,6 +107,19 @@ def missing_quote(symbol: str, now: datetime) -> ValuationQuote:
     )
 
 
+def test_default_agent_uses_official_read_only_market_data_endpoint(
+    tmp_path: Path,
+) -> None:
+    agent = InvestmentAdvisorAgent(
+        load_agent_config("config/agent.yaml"),
+        state_dir=tmp_path,
+    )
+
+    assert agent.market_data.primary.base_url == "https://data-api.binance.vision"
+    assert agent.market_data.primary.exchange == "BINANCE_DATA"
+    assert agent.valuation_quotes.exchange is agent.market_data.primary
+
+
 class MissingReferenceMarketData(FakeMarketData):
     async def cross_check_usd(self, coin_id: str) -> dict[str, dict[str, str]]:
         self.reference_calls.append(coin_id)

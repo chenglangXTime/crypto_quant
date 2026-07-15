@@ -96,7 +96,10 @@ class InvestmentAdvisorAgent:
     ) -> None:
         self.config = config
         if market_data is None:
-            primary = BinanceSpotMarketData()
+            primary = BinanceSpotMarketData(
+                base_url="https://data-api.binance.vision",
+                exchange="BINANCE_DATA",
+            )
             coingecko = CoinGeckoMarketData()
             self.market_data = CompositeMarketDataService(
                 primary,
@@ -118,7 +121,10 @@ class InvestmentAdvisorAgent:
             )
         else:
             self.market_data = market_data
-            primary = BinanceSpotMarketData()
+            primary = BinanceSpotMarketData(
+                base_url="https://data-api.binance.vision",
+                exchange="BINANCE_DATA",
+            )
             coingecko = CoinGeckoMarketData()
             default_valuation_quotes = PublicValuationQuoteService(
                 exchange=primary,
