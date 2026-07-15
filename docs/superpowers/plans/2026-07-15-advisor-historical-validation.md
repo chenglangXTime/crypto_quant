@@ -307,7 +307,7 @@ git commit -m "feat: define advisor validation contracts"
 - Create: `tests/fixtures/advisor_validation/history/BTCUSDT-1h-2025.jsonl`
 - Create: `tests/fixtures/advisor_validation/history/ETHUSDT-1h-2025.jsonl`
 
-- [ ] **Step 1: Write failing row-validation, manifest, and atomic-promotion tests**
+- [x] **Step 1: Write failing row-validation, manifest, and atomic-promotion tests**
 
 Cover timezone awareness, exact one-hour ordering, duplicate/conflicting rows, finite positive prices, OHLC bounds, non-negative volume, exact symbol/interval, missing scored bars, hash mismatch, immutable yearly partitions, deterministic IDs, and atomic `latest` behavior.
 
@@ -329,7 +329,7 @@ def test_dataset_id_depends_only_on_normalized_partition_hashes() -> None:
     assert left.dataset_id == right.dataset_id
 ```
 
-- [ ] **Step 2: Run the focused tests and confirm RED**
+- [x] **Step 2: Run the focused tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_history_data.py -q
@@ -337,7 +337,7 @@ def test_dataset_id_depends_only_on_normalized_partition_hashes() -> None:
 
 Expected: imports fail for missing `history_data` contracts.
 
-- [ ] **Step 3: Implement canonical rows, manifests, and validation**
+- [x] **Step 3: Implement canonical rows, manifests, and validation**
 
 Use these public shapes:
 
@@ -377,7 +377,7 @@ Canonical JSONL rows contain `timestamp`, `symbol`, `exchange`, `interval`, `ope
 
 The dataset ID is SHA-256 of canonical JSON containing only schema version, source name, cutoff, and sorted `(partition path, partition hash)` pairs. Retrieval time remains provenance but does not perturb content identity.
 
-- [ ] **Step 4: Implement atomic store semantics**
+- [x] **Step 4: Implement atomic store semantics**
 
 `DatasetStore(root)` must expose:
 
@@ -391,7 +391,7 @@ def promote(self, candidate: DatasetCandidate) -> HistoricalDataset:
 
 Write under `.staging-` followed by `uuid4().hex`, fsync each partition and manifest, validate hashes from disk, rename staging to the computed dataset ID, then atomically replace `latest.json` using a same-directory temporary file. Never modify an existing dataset directory. Failed staging directories may be cleaned, but the previous `latest.json` must remain byte-for-byte unchanged.
 
-- [ ] **Step 5: Run focused and property tests**
+- [x] **Step 5: Run focused and property tests**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_history_data.py -q
@@ -400,7 +400,7 @@ Write under `.staging-` followed by `uuid4().hex`, fsync each partition and mani
 
 Expected: all tests pass.
 
-- [ ] **Step 6: Commit Task 3**
+- [x] **Step 6: Commit Task 3**
 
 ```bash
 git add crypto_quant/advisor_validation/history_data.py tests/test_advisor_validation_history_data.py tests/fixtures/advisor_validation/history

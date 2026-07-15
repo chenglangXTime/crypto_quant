@@ -1,0 +1,501 @@
+"""Immutable local datasets for public advisor historical validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from uuid import uuid4
+
+from crypto_quant.advisor_validation.contracts import STRATEGY_SYMBOLS
+from crypto_quant.advisor_validation.errors import (
+    DataFailureCode,
+    ValidationError,
+)
+from crypto_quant.data.models import KlineData
+
+
+DATASET_SCHEMA_VERSION = "advisor-validation-dataset-v1"
+_ONE_HOUR = timedelta(hours=1)
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionManifest:
+    """Integrity metadata for one immutable yearly symbol partition."""
+
+    path: str
+    symbol: str
+    interval: str
+    first_open: datetime
+    last_open: datetime
+    row_count: int
+    sha256: str
+    gap_count: int
+    duplicate_count: int
+    conflict_count: int
+    invalid_row_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetManifest:
+    """Content identity and provenance for one complete dataset."""
+
+    schema_version: str
+    dataset_id: str
+    source: str
+    retrieved_at: datetime
+    scored_start: datetime
+    cutoff: datetime
+    partitions: tuple[PartitionManifest, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetCandidate:
+    """Unpublished complete history awaiting integrity validation."""
+
+    source: str
+    retrieved_at: datetime
+    scored_start: datetime
+    cutoff: datetime
+    bars_by_symbol: Mapping[str, Sequence[KlineData]]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalDataset:
+    """A resolved immutable dataset directory and verified manifest."""
+
+    root: Path
+    manifest: DatasetManifest
+
+    def load_bars(self, symbol: str) -> tuple[KlineData, ...]:
+        """Load verified canonical partitions for one configured symbol."""
+        partitions = sorted(
+            (
+                partition
+                for partition in self.manifest.partitions
+                if partition.symbol == symbol
+            ),
+            key=lambda item: item.first_open,
+        )
+        if not partitions:
+            raise ValidationError(
+                DataFailureCode.MANIFEST_MISMATCH,
+                {"symbol": symbol},
+            )
+        rows: list[KlineData] = []
+        for partition in partitions:
+            rows.extend(_read_partition(self.root / partition.path))
+        return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPartition:
+    manifest: PartitionManifest
+    content: bytes
+
+
+class DatasetStore:
+    """Validate, publish, and resolve immutable local research datasets."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def resolve(self, reference: str) -> HistoricalDataset:
+        """Resolve an immutable dataset ID or the atomically pinned latest ID."""
+        dataset_id = self._resolve_id(reference)
+        return self._read_dataset(self.root / dataset_id, expected_id=dataset_id)
+
+    def promote(self, candidate: DatasetCandidate) -> HistoricalDataset:
+        """Validate all content before atomically publishing and pinning it."""
+        prepared = _prepare_candidate(candidate)
+        dataset_id = _dataset_id(
+            source=candidate.source,
+            scored_start=candidate.scored_start,
+            cutoff=candidate.cutoff,
+            partitions=tuple(item.manifest for item in prepared),
+        )
+        manifest = DatasetManifest(
+            schema_version=DATASET_SCHEMA_VERSION,
+            dataset_id=dataset_id,
+            source=candidate.source,
+            retrieved_at=candidate.retrieved_at,
+            scored_start=candidate.scored_start,
+            cutoff=candidate.cutoff,
+            partitions=tuple(item.manifest for item in prepared),
+        )
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        final_path = self.root / dataset_id
+        if final_path.exists():
+            resolved = self._read_dataset(final_path, expected_id=dataset_id)
+            self._write_latest(dataset_id)
+            return resolved
+
+        staging = self.root / f".staging-{uuid4().hex}"
+        staging.mkdir()
+        try:
+            for item in prepared:
+                _write_fsynced(staging / item.manifest.path, item.content)
+            _write_fsynced(
+                staging / "manifest.json",
+                _canonical_json(_manifest_to_dict(manifest)) + b"\n",
+            )
+            _fsync_directory(staging)
+            self._read_dataset(staging, expected_id=dataset_id)
+            os.replace(staging, final_path)
+            _fsync_directory(self.root)
+            self._write_latest(dataset_id)
+        except BaseException:
+            if staging.exists():
+                shutil.rmtree(staging)
+            raise
+        return self._read_dataset(final_path, expected_id=dataset_id)
+
+    def _resolve_id(self, reference: str) -> str:
+        if reference != "latest":
+            return _validated_dataset_id(reference)
+        index_path = self.root / "latest.json"
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+            dataset_id = payload["dataset_id"]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH) from exc
+        if not isinstance(dataset_id, str):
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+        return _validated_dataset_id(dataset_id)
+
+    def _write_latest(self, dataset_id: str) -> None:
+        temporary = self.root / f".latest-{uuid4().hex}.tmp"
+        try:
+            _write_fsynced(
+                temporary,
+                _canonical_json({"dataset_id": dataset_id}) + b"\n",
+            )
+            os.replace(temporary, self.root / "latest.json")
+            _fsync_directory(self.root)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def _read_dataset(self, path: Path, *, expected_id: str) -> HistoricalDataset:
+        try:
+            raw_manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+            manifest = _manifest_from_dict(raw_manifest)
+        except ValidationError:
+            raise
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH) from exc
+
+        if manifest.schema_version != DATASET_SCHEMA_VERSION:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+        if manifest.dataset_id != expected_id:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+        calculated_id = _dataset_id(
+            source=manifest.source,
+            scored_start=manifest.scored_start,
+            cutoff=manifest.cutoff,
+            partitions=manifest.partitions,
+        )
+        if calculated_id != manifest.dataset_id:
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+
+        bars_by_symbol: dict[str, list[KlineData]] = {
+            symbol: [] for symbol in STRATEGY_SYMBOLS
+        }
+        for partition in manifest.partitions:
+            if Path(partition.path).name != partition.path:
+                raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+            partition_path = path / partition.path
+            try:
+                content = partition_path.read_bytes()
+            except OSError as exc:
+                raise ValidationError(DataFailureCode.MANIFEST_MISMATCH) from exc
+            if hashlib.sha256(content).hexdigest() != partition.sha256:
+                raise ValidationError(
+                    DataFailureCode.HASH_MISMATCH,
+                    {"partition": partition.path},
+                )
+            partition_rows = _read_partition(partition_path)
+            _validate_partition_rows(partition_rows, partition)
+            if partition.symbol not in bars_by_symbol:
+                raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+            bars_by_symbol[partition.symbol].extend(partition_rows)
+
+        if set(bars_by_symbol) != set(STRATEGY_SYMBOLS):
+            raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+        for symbol, symbol_rows in bars_by_symbol.items():
+            _validate_symbol_rows(
+                symbol,
+                tuple(symbol_rows),
+                source=manifest.source,
+                scored_start=manifest.scored_start,
+                cutoff=manifest.cutoff,
+            )
+        return HistoricalDataset(path, manifest)
+
+
+def _prepare_candidate(candidate: DatasetCandidate) -> tuple[_PreparedPartition, ...]:
+    _require_utc(candidate.retrieved_at)
+    _require_utc(candidate.scored_start)
+    _require_utc(candidate.cutoff)
+    if not candidate.source or candidate.scored_start >= candidate.cutoff:
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    if set(candidate.bars_by_symbol) != set(STRATEGY_SYMBOLS):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+
+    prepared: list[_PreparedPartition] = []
+    for symbol in STRATEGY_SYMBOLS:
+        rows = tuple(candidate.bars_by_symbol[symbol])
+        _validate_symbol_rows(
+            symbol,
+            rows,
+            source=candidate.source,
+            scored_start=candidate.scored_start,
+            cutoff=candidate.cutoff,
+        )
+        by_year: dict[int, list[KlineData]] = {}
+        for row in rows:
+            by_year.setdefault(row.timestamp.year, []).append(row)
+        for year, yearly_rows in sorted(by_year.items()):
+            content = b"".join(_canonical_row(row) + b"\n" for row in yearly_rows)
+            path = f"{symbol.replace('/', '')}-1h-{year}.jsonl"
+            manifest = PartitionManifest(
+                path=path,
+                symbol=symbol,
+                interval="1h",
+                first_open=yearly_rows[0].timestamp,
+                last_open=yearly_rows[-1].timestamp,
+                row_count=len(yearly_rows),
+                sha256=hashlib.sha256(content).hexdigest(),
+                gap_count=0,
+                duplicate_count=0,
+                conflict_count=0,
+                invalid_row_count=0,
+            )
+            prepared.append(_PreparedPartition(manifest, content))
+    return tuple(sorted(prepared, key=lambda item: item.manifest.path))
+
+
+def _validate_symbol_rows(
+    symbol: str,
+    rows: Sequence[KlineData],
+    *,
+    source: str,
+    scored_start: datetime,
+    cutoff: datetime,
+) -> None:
+    if not rows:
+        raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
+    seen: dict[datetime, KlineData] = {}
+    for row in rows:
+        existing = seen.get(row.timestamp)
+        if existing is not None:
+            code = (
+                DataFailureCode.DUPLICATE_TIMESTAMP
+                if existing == row
+                else DataFailureCode.CONFLICTING_DUPLICATE
+            )
+            raise ValidationError(code, {"symbol": symbol})
+        _validate_row(row, symbol=symbol, source=source)
+        seen[row.timestamp] = row
+    if rows[0].timestamp != scored_start or rows[-1].timestamp + _ONE_HOUR != cutoff:
+        raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
+    if any(later.timestamp - earlier.timestamp != _ONE_HOUR for earlier, later in zip(rows, rows[1:])):
+        raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
+
+
+def _validate_row(row: KlineData, *, symbol: str, source: str) -> None:
+    try:
+        _require_utc(row.timestamp)
+    except ValidationError as exc:
+        raise ValidationError(DataFailureCode.MALFORMED_ROW, {"symbol": symbol}) from exc
+    if row.symbol != symbol or row.interval != "1h" or row.exchange != source:
+        raise ValidationError(DataFailureCode.MALFORMED_ROW, {"symbol": symbol})
+    prices = (row.open, row.high, row.low, row.close)
+    if (
+        any(not price.is_finite() or price <= 0 for price in prices)
+        or not row.volume.is_finite()
+        or row.volume < 0
+        or not row.bid_ask_spread.is_finite()
+        or row.bid_ask_spread < 0
+        or not (row.low <= row.open <= row.high)
+        or not (row.low <= row.close <= row.high)
+    ):
+        raise ValidationError(DataFailureCode.INVALID_OHLCV, {"symbol": symbol})
+
+
+def _validate_partition_rows(
+    rows: Sequence[KlineData],
+    manifest: PartitionManifest,
+) -> None:
+    if (
+        len(rows) != manifest.row_count
+        or not rows
+        or rows[0].timestamp != manifest.first_open
+        or rows[-1].timestamp != manifest.last_open
+        or any(row.symbol != manifest.symbol for row in rows)
+        or any(row.interval != manifest.interval for row in rows)
+        or any(row.timestamp.year != rows[0].timestamp.year for row in rows)
+        or any(later.timestamp - earlier.timestamp != _ONE_HOUR for earlier, later in zip(rows, rows[1:]))
+    ):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+
+
+def _canonical_row(row: KlineData) -> bytes:
+    return _canonical_json(
+        {
+            "bid_ask_spread": str(row.bid_ask_spread),
+            "close": str(row.close),
+            "exchange": row.exchange,
+            "high": str(row.high),
+            "interval": row.interval,
+            "low": str(row.low),
+            "open": str(row.open),
+            "symbol": row.symbol,
+            "timestamp": row.timestamp.isoformat(),
+            "volume": str(row.volume),
+        }
+    )
+
+
+def _read_partition(path: Path) -> tuple[KlineData, ...]:
+    rows: list[KlineData] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            if not line:
+                raise ValueError("empty row")
+            payload = json.loads(line)
+            row = KlineData.from_mapping(payload)
+            if _canonical_row(row).decode("utf-8") != line:
+                raise ValueError("non-canonical row")
+            rows.append(row)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ValidationError(DataFailureCode.MALFORMED_ROW) from exc
+    return tuple(rows)
+
+
+def _dataset_id(
+    *,
+    source: str,
+    scored_start: datetime,
+    cutoff: datetime,
+    partitions: Sequence[PartitionManifest],
+) -> str:
+    identity = {
+        "schema_version": DATASET_SCHEMA_VERSION,
+        "source": source,
+        "scored_start": scored_start.isoformat(),
+        "cutoff": cutoff.isoformat(),
+        "partitions": [
+            {"path": item.path, "sha256": item.sha256}
+            for item in sorted(partitions, key=lambda item: item.path)
+        ],
+    }
+    return hashlib.sha256(_canonical_json(identity)).hexdigest()
+
+
+def _manifest_to_dict(manifest: DatasetManifest) -> dict[str, Any]:
+    return {
+        "schema_version": manifest.schema_version,
+        "dataset_id": manifest.dataset_id,
+        "source": manifest.source,
+        "retrieved_at": manifest.retrieved_at.isoformat(),
+        "scored_start": manifest.scored_start.isoformat(),
+        "cutoff": manifest.cutoff.isoformat(),
+        "partitions": [
+            {
+                "path": item.path,
+                "symbol": item.symbol,
+                "interval": item.interval,
+                "first_open": item.first_open.isoformat(),
+                "last_open": item.last_open.isoformat(),
+                "row_count": item.row_count,
+                "sha256": item.sha256,
+                "gap_count": item.gap_count,
+                "duplicate_count": item.duplicate_count,
+                "conflict_count": item.conflict_count,
+                "invalid_row_count": item.invalid_row_count,
+            }
+            for item in manifest.partitions
+        ],
+    }
+
+
+def _manifest_from_dict(payload: object) -> DatasetManifest:
+    if not isinstance(payload, dict):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    partitions_payload = payload["partitions"]
+    if not isinstance(partitions_payload, list):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    partitions = tuple(
+        PartitionManifest(
+            path=str(item["path"]),
+            symbol=str(item["symbol"]),
+            interval=str(item["interval"]),
+            first_open=_parse_utc(str(item["first_open"])),
+            last_open=_parse_utc(str(item["last_open"])),
+            row_count=int(item["row_count"]),
+            sha256=str(item["sha256"]),
+            gap_count=int(item["gap_count"]),
+            duplicate_count=int(item["duplicate_count"]),
+            conflict_count=int(item["conflict_count"]),
+            invalid_row_count=int(item["invalid_row_count"]),
+        )
+        for item in partitions_payload
+    )
+    return DatasetManifest(
+        schema_version=str(payload["schema_version"]),
+        dataset_id=_validated_dataset_id(str(payload["dataset_id"])),
+        source=str(payload["source"]),
+        retrieved_at=_parse_utc(str(payload["retrieved_at"])),
+        scored_start=_parse_utc(str(payload["scored_start"])),
+        cutoff=_parse_utc(str(payload["cutoff"])),
+        partitions=partitions,
+    )
+
+
+def _parse_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    _require_utc(parsed)
+    return parsed
+
+
+def _require_utc(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+
+
+def _validated_dataset_id(value: str) -> str:
+    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    return value
+
+
+def _canonical_json(payload: object) -> bytes:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _write_fsynced(path: Path, content: bytes) -> None:
+    with path.open("xb") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
