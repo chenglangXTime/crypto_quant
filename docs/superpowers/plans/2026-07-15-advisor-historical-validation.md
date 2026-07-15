@@ -513,13 +513,13 @@ git commit -m "feat: fetch public Binance validation history"
 - Create: `tests/test_advisor_validation_aggregation.py`
 - Create: `tests/test_advisor_validation_causality.py`
 
-- [ ] **Step 1: Write failing aggregation boundary tests**
+- [x] **Step 1: Write failing aggregation boundary tests**
 
 Assert that `KlineData.timestamp` is the candle open, a 1h candle is visible only when `timestamp + 1h <= decision_at`, 4h buckets use UTC hours divisible by four, 1d buckets use UTC midnight, and OHLCV aggregation selects first open, maximum high, minimum low, last close, and summed volume.
 
 Also assert the Shanghai decision sequence maps to UTC `16:00, 20:00, 00:00, 04:00, 08:00, 12:00`, and daily NAV sampling at 08:00 Shanghai maps to 00:00 UTC.
 
-- [ ] **Step 2: Write the failing future-access sentinel**
+- [x] **Step 2: Write the failing future-access sentinel**
 
 ```python
 def test_historical_view_raises_if_strategy_requests_future_bar() -> None:
@@ -534,7 +534,7 @@ def test_historical_view_raises_if_strategy_requests_future_bar() -> None:
 
 Add a sentinel bar with an impossible future close and prove advice at `T` is unchanged whether the sentinel exists or not.
 
-- [ ] **Step 3: Run the focused tests and confirm RED**
+- [x] **Step 3: Run the focused tests and confirm RED**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_aggregation.py tests/test_advisor_validation_causality.py -q
@@ -542,7 +542,7 @@ Add a sentinel bar with an impossible future close and prove advice at `T` is un
 
 Expected: imports fail for missing aggregation/view APIs.
 
-- [ ] **Step 4: Implement aggregation and visible history**
+- [x] **Step 4: Implement aggregation and visible history**
 
 Expose:
 
@@ -571,11 +571,11 @@ class HistoricalView:
 
 Require every derived 4h bucket to contain four consecutive 1h bars and every derived 1d bucket to contain 24. Incomplete buckets are omitted, never padded.
 
-- [ ] **Step 5: Implement calendar half-year windows and warm-up eligibility**
+- [x] **Step 5: Implement calendar half-year windows and warm-up eligibility**
 
 Create `calendar_half_years(start, cutoff)` that returns `[Jan 1, Jul 1)` and `[Jul 1, Jan 1)` UTC boundaries corresponding to Asia/Shanghai calendar labels. A window is eligible only if all required warm-up bars exist before its first decision and every scored 1h bar through the window end exists. Return explicit `WindowEligibility(label, start, end, eligible, reason_code)` for ineligible windows.
 
-- [ ] **Step 6: Run aggregation and causality tests**
+- [x] **Step 6: Run aggregation and causality tests**
 
 ```bash
 .venv/bin/python -m pytest tests/test_advisor_validation_aggregation.py tests/test_advisor_validation_causality.py -q
@@ -583,7 +583,7 @@ Create `calendar_half_years(start, cutoff)` that returns `[Jan 1, Jul 1)` and `[
 
 Expected: all tests pass.
 
-- [ ] **Step 7: Commit Task 5**
+- [x] **Step 7: Commit Task 5**
 
 ```bash
 git add crypto_quant/advisor_validation/aggregation.py tests/test_advisor_validation_aggregation.py tests/test_advisor_validation_causality.py
