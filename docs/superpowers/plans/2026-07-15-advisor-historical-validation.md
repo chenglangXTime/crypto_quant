@@ -31,7 +31,7 @@
 - Modify: `crypto_quant/advisor/agent.py`
 - Modify: `tests/test_advisor_orchestration.py`
 
-- [ ] **Step 1: Write the failing pure-core parity tests**
+- [x] **Step 1: Write the failing pure-core parity tests**
 
 Create fixtures with GOOD BTC/ETH `MarketSeries`, deterministic `MultiSymbolState`, fixed positions, fixed drawdowns, and a fixed UTC decision time. Test these contracts:
 
@@ -87,7 +87,7 @@ def test_decision_core_never_increases_risk_when_quality_is_degraded() -> None:
     )
 ```
 
-- [ ] **Step 2: Run the focused tests and confirm RED**
+- [x] **Step 2: Run the focused tests and confirm RED**
 
 Run:
 
@@ -97,7 +97,7 @@ Run:
 
 Expected: collection fails with `ModuleNotFoundError: crypto_quant.advisor.decision_core`.
 
-- [ ] **Step 3: Introduce the side-effect-free input contract and decision core**
+- [x] **Step 3: Introduce the side-effect-free input contract and decision core**
 
 Create the public contract below. Move the existing bodies of `_generate_advice`, `_clamp_portfolio_targets`, `_cash_ratio_suggestion`, and `_combined_quality_status` into `AdvisorDecisionCore` without changing branch order, reason text, action selection, cap arithmetic, or next-check calculation.
 
@@ -138,7 +138,7 @@ class AdvisorDecisionCore:
 
 The core must not import `InvestmentAdvisorAgent`, `PortfolioTracker`, data providers, execution modules, notification modules, or filesystem APIs. It receives `recent_pnls` and `held_symbols` explicitly so it never reaches into live state.
 
-- [ ] **Step 4: Route the live agent through the shared core**
+- [x] **Step 4: Route the live agent through the shared core**
 
 In `InvestmentAdvisorAgent.__init__` create one `AdvisorDecisionCore`. Replace `_generate_advice` internals with a compatibility wrapper so existing callers and tests remain stable:
 
@@ -163,7 +163,7 @@ return self.decision_core.generate(
 
 Delete the duplicated private clamp/cash/quality implementations from the agent after all call sites use the core. Keep state analysis and market fetching in the live agent.
 
-- [ ] **Step 5: Run parity and live regressions**
+- [x] **Step 5: Run parity and live regressions**
 
 Run:
 
@@ -173,7 +173,7 @@ Run:
 
 Expected: all tests pass and the exact live/core `PortfolioAdvice` equality assertion is green.
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add crypto_quant/advisor/decision_core.py crypto_quant/advisor/agent.py tests/test_advisor_decision_core.py tests/test_advisor_orchestration.py

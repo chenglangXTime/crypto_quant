@@ -23,6 +23,10 @@ from crypto_quant.advisor.data_quality import (
     MarketSeries,
     QualityStatus,
 )
+from crypto_quant.advisor.decision_core import (
+    AdvisorDecisionCore,
+    DecisionPortfolioState,
+)
 from crypto_quant.advisor.market_state import (
     MarketState,
     MarketStateEngine,
@@ -39,7 +43,6 @@ from crypto_quant.advisor.risk_policy import (
     return_correlation,
 )
 from crypto_quant.advisor.signal_fusion import (
-    AdviceAction,
     PortfolioAdvice,
     SignalFusionEngine,
     TradingAdvice,
@@ -144,13 +147,8 @@ class InvestmentAdvisorAgent:
             state_root / "advisor-runs.jsonl"
         )
         self.market_engine = MarketStateEngine(**asdict(config.market_state))
-        self.fusion_engine = SignalFusionEngine(
-            max_position_pct=config.portfolio.max_position_pct,
-            max_total_crypto_pct=config.portfolio.max_total_crypto_pct,
-            **asdict(config.signal_fusion),
-        )
+        self.decision_core = AdvisorDecisionCore(config)
         self.data_validator = MarketDataValidator(config.data_quality)
-        self.risk_policy = RiskPolicy(config.portfolio, config.risk)
         self.brief_generator = DailyBriefGenerator(
             max_daily_drawdown_pct=config.risk.max_daily_drawdown_pct,
             max_total_drawdown_pct=config.risk.max_total_drawdown_pct,
@@ -158,6 +156,24 @@ class InvestmentAdvisorAgent:
         )
         self._recent_pnls: list[tuple[datetime, Decimal]] = []
         self._last_report_time: datetime | None = None
+
+    @property
+    def fusion_engine(self) -> SignalFusionEngine:
+        """Expose the shared engine for backward-compatible quick checks."""
+        return self.decision_core.fusion_engine
+
+    @fusion_engine.setter
+    def fusion_engine(self, value: SignalFusionEngine) -> None:
+        self.decision_core.fusion_engine = value
+
+    @property
+    def risk_policy(self) -> RiskPolicy:
+        """Expose the shared policy while preserving test injection behavior."""
+        return self.decision_core.risk_policy
+
+    @risk_policy.setter
+    def risk_policy(self, value: RiskPolicy) -> None:
+        self.decision_core.risk_policy = value
 
     async def run_daily_cycle(self, now: datetime | None = None) -> DailyBrief:
         """Run one daily analysis from one validated market-data batch."""
@@ -574,88 +590,21 @@ class InvestmentAdvisorAgent:
         now: datetime,
     ) -> PortfolioAdvice:
         """Generate and risk-filter advice without refetching market data."""
-        symbol_advices: dict[str, TradingAdvice] = {}
-        for symbol, state in market_states.states.items():
-            series_by_interval = batch[symbol]
-            series = [series_by_interval[key] for key in ("1h", "4h", "1d")]
-            current_pct = current_positions[symbol]
-            candidate = self.fusion_engine.generate_advice(
-                symbol,
-                state,
-                current_pct,
-                list(series_by_interval["1h"].bars),
-                list(series_by_interval["4h"].bars),
-                list(series_by_interval["1d"].bars),
-                self._recent_pnl_values(now),
-            )
-            symbol_advices[symbol] = self.risk_policy.apply(
-                candidate,
-                RiskContext(
-                    current_position_pct=current_pct,
-                    total_crypto_pct=portfolio_brief.crypto_ratio,
-                    daily_drawdown_pct=portfolio_brief.daily_drawdown_pct,
-                    max_drawdown_pct=portfolio_brief.max_drawdown_pct,
-                    data_status=(
-                        self._combined_quality_status(series)
-                        if portfolio_brief.valuation_status == "available"
-                        else QualityStatus.CONFLICTED
-                    ),
-                    max_pair_correlation=correlation,
-                ),
-            )
-
-        symbol_advices = self._clamp_portfolio_targets(
-            symbol_advices,
-            current_positions,
-            portfolio_brief.valuation_only_ratio,
-        )
-        if portfolio_brief.valuation_status != "available":
-            symbol_advices = {
-                symbol: (
-                    replace(
-                        item,
-                        action=AdviceAction.HOLD,
-                        target_position_pct=Decimal("0"),
-                        reason=(
-                            item.reason
-                            + "；已持有但当前比例不可估值，保持持有且禁止增加风险"
-                        ),
-                        trigger="持仓估值 unavailable，等待可信行情恢复",
-                    )
-                    if symbol in self.portfolio.manual_positions
-                    and self.portfolio.manual_positions[symbol].quantity > 0
-                    else item
-                )
-                for symbol, item in symbol_advices.items()
-            }
-        cash_suggestion = (
-            None
-            if portfolio_brief.valuation_status != "available"
-            else self._cash_ratio_suggestion(
-                symbol_advices,
-                portfolio_brief.valuation_only_ratio,
-            )
-        )
-        actions = {advice.action for advice in symbol_advices.values()}
-        if actions & {AdviceAction.REDUCE, AdviceAction.EXIT}:
-            overall = "防御型"
-        elif actions & {AdviceAction.INCREASE, AdviceAction.MINOR_ADD}:
-            overall = "积极型"
-        else:
-            overall = "观望型"
-
-        return PortfolioAdvice(
-            timestamp=now,
-            symbol_advices=symbol_advices,
-            overall_action=overall,
-            cash_ratio_suggestion=cash_suggestion,
-            risk_summary=(
-                f"市场情绪: {market_states.overall_sentiment}, "
-                f"风险: {market_states.risk_level}"
+        return self.decision_core.generate(
+            market_states=market_states,
+            batch=batch,
+            portfolio=DecisionPortfolioState(
+                current_positions=current_positions,
+                crypto_ratio=portfolio_brief.crypto_ratio,
+                valuation_only_ratio=portfolio_brief.valuation_only_ratio,
+                daily_drawdown_pct=portfolio_brief.daily_drawdown_pct,
+                max_drawdown_pct=portfolio_brief.max_drawdown_pct,
+                valuation_available=portfolio_brief.valuation_status == "available",
+                held_symbols=frozenset(self._nonzero_position_symbols()),
             ),
-            macro_warnings=["宏观信息层：unavailable（未接入，不参与数值决策）"],
-            next_check_time=now
-            + timedelta(hours=self.config.schedule.event_check_interval_hours),
+            correlation=correlation,
+            now=now,
+            recent_pnls=tuple(self._recent_pnl_values(now)),
         )
 
     def _clamp_portfolio_targets(
@@ -664,61 +613,23 @@ class InvestmentAdvisorAgent:
         current_positions: dict[str, Decimal],
         valuation_only_ratio: Decimal,
     ) -> dict[str, TradingAdvice]:
-        """Apply one deterministic portfolio-wide cap after per-symbol policy."""
-        cap = max(
-            Decimal("0"),
-            self.config.portfolio.max_total_crypto_pct - valuation_only_ratio,
+        """Delegate portfolio-wide cap enforcement to the shared core."""
+        return self.decision_core.clamp_portfolio_targets(
+            advices,
+            current_positions,
+            valuation_only_ratio,
         )
-        total = sum(
-            (item.target_position_pct for item in advices.values()),
-            Decimal("0"),
-        )
-        if total <= cap or total <= 0:
-            return advices
-
-        clamped: dict[str, TradingAdvice] = {}
-        allocated = Decimal("0")
-        symbols = sorted(advices)
-        for index, symbol in enumerate(symbols):
-            item = advices[symbol]
-            if index == len(symbols) - 1:
-                target = max(Decimal("0"), cap - allocated)
-            else:
-                target = item.target_position_pct * cap / total
-                allocated += target
-            current = current_positions[symbol]
-            if target > current:
-                action = (
-                    AdviceAction.MINOR_ADD
-                    if item.action is AdviceAction.MINOR_ADD
-                    else AdviceAction.INCREASE
-                )
-            elif target < current:
-                action = AdviceAction.EXIT if target == 0 else AdviceAction.REDUCE
-            else:
-                action = AdviceAction.HOLD if current > 0 else AdviceAction.WATCH
-            clamped[symbol] = replace(
-                item,
-                action=action,
-                target_position_pct=target,
-                reason=item.reason + "；目标仓位已按完整组合上限统一收紧",
-            )
-        return clamped
 
     def _cash_ratio_suggestion(
         self,
         symbol_advices: dict[str, TradingAdvice],
         valuation_only_ratio: Decimal,
     ) -> Decimal:
-        strategy_target = sum(
-            (item.target_position_pct for item in symbol_advices.values()),
-            Decimal("0"),
+        """Delegate cash target calculation to the shared core."""
+        return self.decision_core.cash_ratio_suggestion(
+            symbol_advices,
+            valuation_only_ratio,
         )
-        complete_target = min(
-            self.config.portfolio.max_total_crypto_pct,
-            strategy_target + valuation_only_ratio,
-        )
-        return Decimal("1") - complete_target
 
     def _nonzero_position_symbols(self) -> tuple[str, ...]:
         return tuple(
@@ -782,14 +693,7 @@ class InvestmentAdvisorAgent:
     def _combined_quality_status(
         series: list[MarketSeries],
     ) -> QualityStatus:
-        for status in (
-            QualityStatus.INSUFFICIENT,
-            QualityStatus.CONFLICTED,
-            QualityStatus.STALE,
-        ):
-            if any(item.status is status for item in series):
-                return status
-        return QualityStatus.GOOD
+        return AdvisorDecisionCore.combined_quality_status(series)
 
     @staticmethod
     def _daily_return_correlation(
