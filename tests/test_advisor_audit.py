@@ -121,6 +121,31 @@ async def test_daily_cycle_appends_one_complete_audit_event(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_injected_portfolio_tracker_keeps_default_audit_in_same_state_root(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    now = datetime(2026, 7, 13, tzinfo=timezone.utc)
+    config = load_agent_config("config/agent.yaml")
+    working = tmp_path / "working"
+    working.mkdir()
+    monkeypatch.chdir(working)
+    isolated = tmp_path / "isolated"
+    tracker = PortfolioTracker(isolated / "portfolio.json")
+    tracker.set_cash(Decimal("100000"))
+    agent = InvestmentAdvisorAgent(
+        config,
+        market_data=FakeMarketData(now),
+        portfolio_tracker=tracker,
+    )
+
+    await agent.run_daily_cycle(now=now)
+
+    assert (isolated / "advisor-runs.jsonl").is_file()
+    assert not (working / "state" / "advisor-runs.jsonl").exists()
+
+
+@pytest.mark.asyncio
 async def test_portfolio_quote_audit_is_normalized_and_sensitive_free(
     tmp_path: Path,
 ) -> None:

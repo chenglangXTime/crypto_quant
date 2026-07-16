@@ -137,7 +137,12 @@ class InvestmentAdvisorAgent:
                 max_deviation=config.data_quality.max_cross_source_deviation_pct,
             )
         self.valuation_quotes = valuation_quotes or default_valuation_quotes
-        state_root = state_dir or Path("state")
+        if state_dir is not None:
+            state_root = state_dir
+        elif portfolio_tracker is not None:
+            state_root = portfolio_tracker.state_file.parent
+        else:
+            state_root = Path("state")
         self.portfolio = portfolio_tracker or PortfolioTracker(
             state_file=state_root / "advisor_portfolio.json",
             allowed_symbols=config.allowed_position_symbols,
