@@ -160,6 +160,12 @@ operational evidence was insufficient. Historical results do not guarantee
 future performance. Costs are modeled, no parameter optimization occurs, and
 the artifacts are research evidence rather than execution instructions.
 
+The immutable dataset records 60 frozen Binance-wide maintenance hours verified
+as synchronously unavailable for BTC/ETH in both public REST history and valid
+official archive candles. These hours are never interpolated: decisions and
+fills pause, and replay resumes only after every configured lookback is GOOD.
+Any unrecognized or symbol-specific gap remains `INVALID_DATA`.
+
 ### Phase 2: Scheduled Read-Only Notifications
 
 Phase 2 adds ServerChan delivery and deterministic change alerts. Credentials

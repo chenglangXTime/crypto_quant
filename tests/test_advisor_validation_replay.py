@@ -12,6 +12,7 @@ from crypto_quant.advisor.decision_core import AdvisorDecisionCore
 from crypto_quant.advisor_validation.contracts import COST_SCENARIOS, ValidationVerdict
 from crypto_quant.advisor_validation.errors import DataFailureCode, ValidationError
 from crypto_quant.advisor_validation.history_data import (
+    BINANCE_MAINTENANCE_EXCLUSIONS,
     DatasetCandidate,
     DatasetManifest,
     DatasetStore,
@@ -29,6 +30,8 @@ def _dataset(
     *,
     start: datetime = datetime(2023, 11, 1, tzinfo=UTC),
     cutoff: datetime = datetime(2025, 1, 1, tzinfo=UTC),
+    source: str = "TEST_FIXTURE",
+    exclusions: tuple[datetime, ...] = (),
 ):
     hours = int((cutoff - start).total_seconds() // 3600)
     bars_by_symbol: dict[str, tuple[KlineData, ...]] = {}
@@ -49,7 +52,7 @@ def _dataset(
                 KlineData(
                     timestamp=start + timedelta(hours=index),
                     symbol=symbol,
-                    exchange="TEST_FIXTURE",
+                    exchange=source,
                     interval="1h",
                     open=open_price,
                     high=max(open_price, close) + amplitude,
@@ -59,14 +62,17 @@ def _dataset(
                     bid_ask_spread=Decimal("0.0005"),
                 )
             )
-        bars_by_symbol[symbol] = tuple(rows)
+        bars_by_symbol[symbol] = tuple(
+            row for row in rows if row.timestamp not in exclusions
+        )
     return DatasetStore(tmp_path / "datasets").promote(
         DatasetCandidate(
-            source="TEST_FIXTURE",
+            source=source,
             retrieved_at=cutoff,
             scored_start=start,
             cutoff=cutoff,
             bars_by_symbol=bars_by_symbol,
+            maintenance_exclusions=exclusions,
         )
     )
 
@@ -198,3 +204,57 @@ def test_incomplete_edge_window_is_excluded_without_invalidating_data(
     assert len(result.windows) == 1
     assert result.windows[0].reason_code == "incomplete_coverage"
     assert result.windows[0].replay is None
+
+
+def test_replay_pauses_for_approved_maintenance_and_resumes_after_warmup(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2019, 1, 1, tzinfo=UTC)
+    cutoff = datetime(2019, 8, 1, tzinfo=UTC)
+    exclusions = tuple(
+        instant
+        for instant in BINANCE_MAINTENANCE_EXCLUSIONS
+        if start <= instant < cutoff
+    )
+    dataset = _dataset(
+        tmp_path,
+        start=start,
+        cutoff=cutoff,
+        source="BINANCE_DATA",
+        exclusions=exclusions,
+    )
+
+    result = ValidationReplay(load_agent_config("config/agent.yaml"), dataset).run()
+
+    assert result.verdict is not ValidationVerdict.INVALID_DATA
+    assert result.maintenance_exclusions == tuple(
+        instant.isoformat() for instant in exclusions
+    )
+    assert result.continuous["base"].advice_count > 0
+    assert result.continuous["base"].audit.skipped_fill_count >= 0
+
+
+def test_half_year_is_ineligible_until_maintenance_warmup_recovers(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2019, 6, 1, tzinfo=UTC)
+    cutoff = datetime(2020, 7, 1, tzinfo=UTC)
+    exclusions = tuple(
+        instant
+        for instant in BINANCE_MAINTENANCE_EXCLUSIONS
+        if start <= instant < cutoff
+    )
+    dataset = _dataset(
+        tmp_path,
+        start=start,
+        cutoff=cutoff,
+        source="BINANCE_DATA",
+        exclusions=exclusions,
+    )
+
+    result = ValidationReplay(load_agent_config("config/agent.yaml"), dataset).run()
+    window = next(item for item in result.windows if item.label == "2020-H1")
+
+    assert window.eligible is False
+    assert window.reason_code == "maintenance_warmup"
+    assert window.replay is None

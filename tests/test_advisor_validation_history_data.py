@@ -12,6 +12,7 @@ from crypto_quant.advisor_validation.errors import (
     ValidationError,
 )
 from crypto_quant.advisor_validation.history_data import (
+    BINANCE_MAINTENANCE_EXCLUSIONS,
     DATASET_SCHEMA_VERSION,
     DatasetCandidate,
     DatasetStore,
@@ -102,6 +103,79 @@ def test_invalid_refresh_does_not_replace_latest(tmp_path: Path) -> None:
 
     assert caught.value.code is DataFailureCode.MISSING_BAR
     assert store.resolve("latest").manifest.dataset_id == first.manifest.dataset_id
+
+
+def test_only_frozen_synchronous_maintenance_hours_may_be_excluded(
+    tmp_path: Path,
+) -> None:
+    assert len(BINANCE_MAINTENANCE_EXCLUSIONS) == 60
+    start = datetime(2019, 3, 12, 1, tzinfo=UTC)
+    cutoff = datetime(2019, 3, 12, 9, tzinfo=UTC)
+    excluded = tuple(
+        instant
+        for instant in BINANCE_MAINTENANCE_EXCLUSIONS
+        if start <= instant < cutoff
+    )
+    assert len(excluded) == 6
+
+    def rows(symbol: str) -> tuple[KlineData, ...]:
+        base = Decimal("100") if symbol == "BTC/USDT" else Decimal("10")
+        return tuple(
+            KlineData(
+                timestamp=start + timedelta(hours=index),
+                symbol=symbol,
+                exchange="BINANCE_DATA",
+                interval="1h",
+                open=base,
+                high=base + 1,
+                low=base - 1,
+                close=base,
+                volume=Decimal("100"),
+            )
+            for index in range(8)
+            if start + timedelta(hours=index) not in excluded
+        )
+
+    dataset = DatasetStore(tmp_path).promote(
+        DatasetCandidate(
+            source="BINANCE_DATA",
+            retrieved_at=datetime(2026, 7, 15, tzinfo=UTC),
+            scored_start=start,
+            cutoff=cutoff,
+            bars_by_symbol={
+                "BTC/USDT": rows("BTC/USDT"),
+                "ETH/USDT": rows("ETH/USDT"),
+            },
+            maintenance_exclusions=excluded,
+        )
+    )
+
+    assert dataset.manifest.maintenance_exclusions == excluded
+    assert all(partition.gap_count == 6 for partition in dataset.manifest.partitions)
+    assert DatasetStore(tmp_path).resolve("latest").manifest == dataset.manifest
+
+
+def test_symbol_specific_gap_cannot_be_declared_as_maintenance(tmp_path: Path) -> None:
+    excluded = (BINANCE_MAINTENANCE_EXCLUSIONS[0],)
+    start = excluded[0] - timedelta(hours=1)
+    full = _bars("ETH/USDT")
+    full = tuple(replace(row, timestamp=start + timedelta(hours=index)) for index, row in enumerate(full))
+    btc = tuple(row for row in full if row.timestamp not in excluded)
+    btc = tuple(replace(row, symbol="BTC/USDT") for row in btc)
+
+    with pytest.raises(ValidationError) as caught:
+        DatasetStore(tmp_path).promote(
+            DatasetCandidate(
+                source="BINANCE_DATA",
+                retrieved_at=datetime(2026, 7, 15, tzinfo=UTC),
+                scored_start=start,
+                cutoff=start + timedelta(hours=3),
+                bars_by_symbol={"BTC/USDT": btc, "ETH/USDT": full},
+                maintenance_exclusions=excluded,
+            )
+        )
+
+    assert caught.value.code is DataFailureCode.MISSING_BAR
 
 
 @pytest.mark.parametrize(

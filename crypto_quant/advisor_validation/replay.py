@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence, cast
 from zoneinfo import ZoneInfo
 
 from crypto_quant.advisor.config import AgentConfig
@@ -111,6 +111,7 @@ class ValidationReplayResult:
     gates: tuple[GateResult, ...]
     verdict: ValidationVerdict
     integrity_failures: tuple[str, ...]
+    maintenance_exclusions: tuple[str, ...] = ()
 
     def to_canonical_json(self) -> str:
         """Return a byte-stable normalized JSON representation."""
@@ -138,9 +139,10 @@ class _CausalSeries:
             one_hour = tuple(sorted(rows, key=lambda row: row.timestamp))
             self._add(symbol, "1h", one_hour, _ONE_HOUR)
             for interval, duration in (("4h", timedelta(hours=4)), ("1d", timedelta(days=1))):
+                aggregate_interval = cast(Literal["4h", "1d"], interval)
                 aggregated = aggregate_completed(
                     one_hour,
-                    interval=interval,  # type: ignore[arg-type]
+                    interval=aggregate_interval,
                     visible_through=cutoff,
                 )
                 self._add(symbol, interval, aggregated, duration)
@@ -224,18 +226,29 @@ class ValidationReplay:
         window_results: list[WindowReplayResult] = []
         for window in calendar_half_years(manifest.scored_start, manifest.cutoff):
             replay: ScenarioReplayResult | None = None
+            effective_window = window
             if window.eligible:
                 window_decisions = tuple(
                     instant for instant in scheduled if window.start <= instant < window.end
                 )
-                replay, _ = self._run_advisor(
+                if not window_decisions or not self._all_series_good(
                     causal,
-                    fills,
-                    window_decisions,
-                    COST_SCENARIOS[0],
-                    label=window.label,
-                )
-            window_results.append(self._window_result(window, replay))
+                    window_decisions[0],
+                ):
+                    effective_window = replace(
+                        window,
+                        eligible=False,
+                        reason_code="maintenance_warmup",
+                    )
+                else:
+                    replay, _ = self._run_advisor(
+                        causal,
+                        fills,
+                        window_decisions,
+                        COST_SCENARIOS[0],
+                        label=window.label,
+                    )
+            window_results.append(self._window_result(effective_window, replay))
 
         eligible_windows = tuple(
             item for item in window_results if item.eligible and item.replay is not None
@@ -274,6 +287,10 @@ class ValidationReplay:
             gates=verdict.gates,
             verdict=verdict.verdict,
             integrity_failures=verdict.integrity_failures,
+            maintenance_exclusions=tuple(
+                instant.isoformat()
+                for instant in manifest.maintenance_exclusions
+            ),
         )
 
     def _run_advisor(
@@ -299,7 +316,7 @@ class ValidationReplay:
                 for series in intervals.values()
             )
             if not all_good:
-                if used:
+                if used and not self.dataset.manifest.maintenance_exclusions:
                     raise ValidationError(DataFailureCode.MISSING_BAR)
                 continue
             used.append(instant)
@@ -530,6 +547,14 @@ class ValidationReplay:
             audit=portfolio.audit,
             fills=portfolio.fills,
             daily_nav=nav,
+        )
+
+    def _all_series_good(self, causal: _CausalSeries, instant: datetime) -> bool:
+        validator = MarketDataValidator(self.config.data_quality)
+        return all(
+            series.status is QualityStatus.GOOD
+            for intervals in self._validated_batch(causal, validator, instant).values()
+            for series in intervals.values()
         )
 
     @staticmethod

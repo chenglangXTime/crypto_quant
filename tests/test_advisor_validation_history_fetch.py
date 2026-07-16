@@ -13,6 +13,7 @@ from crypto_quant.advisor_validation.errors import (
     ValidationError,
 )
 from crypto_quant.advisor_validation.history_data import (
+    BINANCE_MAINTENANCE_EXCLUSIONS,
     BinanceHistoricalKlineSource,
     DatasetCandidate,
     DatasetStore,
@@ -164,6 +165,38 @@ async def test_fetcher_retries_each_page_at_most_three_times(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_fetcher_promotes_only_verified_synchronous_maintenance_gaps(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2019, 3, 11, 16, tzinfo=UTC)
+    rows = _hourly_rows(start, 24)
+    excluded = frozenset(
+        instant
+        for instant in BINANCE_MAINTENANCE_EXCLUSIONS
+        if start <= instant < start + timedelta(hours=24)
+    )
+    source = FakeHistoricalSource(
+        {
+            symbol: tuple(row for row in symbol_rows if row.timestamp not in excluded)
+            for symbol, symbol_rows in rows.items()
+        }
+    )
+
+    dataset = await HistoricalDatasetFetcher(
+        source,
+        DatasetStore(tmp_path),
+        retry_delays=(0, 0, 0),
+    ).fetch(
+        start=date(2019, 3, 12),
+        end=date(2019, 3, 13),
+        now=datetime(2026, 7, 15, tzinfo=UTC),
+    )
+
+    assert set(dataset.manifest.maintenance_exclusions) == excluded
+    assert sum(partition.gap_count for partition in dataset.manifest.partitions) == 12
+
+
+@pytest.mark.asyncio
 async def test_failed_fetch_never_replaces_existing_latest(tmp_path: Path) -> None:
     old_start = datetime(2025, 1, 1, tzinfo=UTC)
     old_rows = _hourly_rows(old_start, 3)
@@ -193,4 +226,3 @@ async def test_failed_fetch_never_replaces_existing_latest(tmp_path: Path) -> No
     assert caught.value.code is DataFailureCode.DOWNLOAD_FAILED
     assert store.resolve("latest").manifest.dataset_id == existing.manifest.dataset_id
     assert len(source.calls) == 3
-

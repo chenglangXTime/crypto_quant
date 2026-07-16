@@ -9,13 +9,15 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from crypto_quant.advisor_validation.replay import ValidationReplayResult
 
 
-REPORT_SCHEMA_VERSION = "advisor-validation-report-v1"
+REPORT_SCHEMA_VERSION = "advisor-validation-report-v2"
 _RUN_ID = re.compile(r"[0-9a-f]{64}")
+_GIT_COMMIT = re.compile(r"[0-9a-f]{40,64}")
 _LIMITATIONS = (
     "Historical results do not guarantee future performance.",
     "Validation covers BTC/USDT and ETH/USDT only.",
@@ -121,6 +123,14 @@ class ValidationReportWriter:
         replay = json.loads(result.to_canonical_json())
         continuous = replay["continuous"]
         regimes = {name: path["attribution"] for name, path in continuous.items()}
+        for path in continuous.values():
+            _compact_scenario_evidence(path)
+        for scenarios in replay["benchmarks"].values():
+            for path in scenarios.values():
+                _compact_scenario_evidence(path)
+        for window in replay["windows"]:
+            if window["replay"] is not None:
+                _compact_scenario_evidence(window["replay"])
         return {
             "schema_version": REPORT_SCHEMA_VERSION,
             "validation_run_id": result.validation_run_id,
@@ -146,6 +156,11 @@ class ValidationReportWriter:
             "gates": replay["gates"],
             "verdict": replay["verdict"],
             "integrity_failures": replay["integrity_failures"],
+            "data_exclusions": {
+                "count": len(result.maintenance_exclusions),
+                "hours": list(result.maintenance_exclusions),
+                "policy": "BINANCE_VERIFIED_MAINTENANCE_NO_SYNTHETIC_BARS",
+            },
             "limitations": list(_LIMITATIONS),
         }
 
@@ -205,7 +220,7 @@ def _atomic_write(path: Path, content: str) -> None:
 def _current_git_commit() -> str:
     try:
         completed = subprocess.run(
-            ("git", "rev-parse", "HEAD"),
+            ("/usr/bin/git", "rev-parse", "HEAD"),
             check=True,
             capture_output=True,
             text=True,
@@ -213,4 +228,18 @@ def _current_git_commit() -> str:
         value = completed.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return "unknown"
-    return value if _RUN_ID.fullmatch(value) else "unknown"
+    return value if _GIT_COMMIT.fullmatch(value) else "unknown"
+
+
+def _compact_scenario_evidence(path: dict[str, Any]) -> None:
+    """Retain deterministic audit evidence without embedding every time-series row."""
+    fills = path.pop("fills")
+    daily_nav = path.pop("daily_nav")
+    path["evidence_summary"] = {
+        "daily_nav_count": len(daily_nav),
+        "daily_nav_end": daily_nav[-1]["timestamp"] if daily_nav else None,
+        "daily_nav_start": daily_nav[0]["timestamp"] if daily_nav else None,
+        "fill_count": len(fills),
+        "first_fill_time": fills[0]["eligible_fill_time"] if fills else None,
+        "last_fill_time": fills[-1]["eligible_fill_time"] if fills else None,
+    }

@@ -41,7 +41,7 @@ def test_validate_show_does_not_construct_live_or_replay_components(
     runs.mkdir(parents=True)
     run_id = "a" * 64
     payload = {
-        "schema_version": "advisor-validation-report-v1",
+        "schema_version": "advisor-validation-report-v2",
         "validation_run_id": run_id,
         "verdict": "FAIL",
     }

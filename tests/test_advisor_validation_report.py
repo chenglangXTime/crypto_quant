@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -77,6 +78,7 @@ def _result() -> ValidationReplayResult:
         gates=gates,
         verdict=ValidationVerdict.FAIL,
         integrity_failures=(),
+        maintenance_exclusions=("2019-03-12T02:00:00+00:00",),
     )
 
 
@@ -91,7 +93,7 @@ def test_report_is_canonical_complete_and_locally_resolvable(tmp_path: Path) -> 
     payload = json.loads(artifacts.json_path.read_text(encoding="utf-8"))
     markdown = artifacts.markdown_path.read_text(encoding="utf-8")
 
-    assert payload["schema_version"] == "advisor-validation-report-v1"
+    assert payload["schema_version"] == "advisor-validation-report-v2"
     assert payload["validation_run_id"] == "a" * 64
     assert payload["provenance"] == {
         "config_hash": "c" * 64,
@@ -110,15 +112,38 @@ def test_report_is_canonical_complete_and_locally_resolvable(tmp_path: Path) -> 
     assert payload["verdict"] == "FAIL"
     assert payload["results"]["continuous"]["base"]["metrics"]["total_return"] == "0.12"
     assert payload["results"]["continuous"]["base"]["metrics"]["sharpe"] is None
+    assert "fills" not in payload["results"]["continuous"]["base"]
+    assert "daily_nav" not in payload["results"]["continuous"]["base"]
+    assert payload["results"]["continuous"]["base"]["evidence_summary"] == {
+        "daily_nav_count": 0,
+        "daily_nav_end": None,
+        "daily_nav_start": None,
+        "fill_count": 0,
+        "first_fill_time": None,
+        "last_fill_time": None,
+    }
     assert set(payload["assumptions"]["costs"]) == {"base", "stress", "extreme"}
     assert "T+1h" in payload["assumptions"]["fill"]
     assert len(payload["limitations"]) == 6
+    assert payload["data_exclusions"] == {
+        "count": 1,
+        "hours": ["2019-03-12T02:00:00+00:00"],
+        "policy": "BINANCE_VERIFIED_MAINTENANCE_NO_SYNTHETIC_BARS",
+    }
     assert writer.read("latest") == payload
     assert writer.read("a" * 64) == payload
     assert "gate-6" in markdown
     assert "research evidence" in markdown
     assert "buy now" not in markdown.lower()
     assert "sell now" not in markdown.lower()
+
+
+def test_report_default_provenance_resolves_a_real_git_commit(tmp_path: Path) -> None:
+    payload = json.loads(
+        ValidationReportWriter(tmp_path).write(_result()).json_path.read_text(encoding="utf-8")
+    )
+
+    assert re.fullmatch(r"[0-9a-f]{40,64}", payload["provenance"]["git_commit"])
 
 
 def test_report_failures_expose_only_stable_redacted_codes(

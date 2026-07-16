@@ -25,9 +25,43 @@ from crypto_quant.data.models import KlineData
 from crypto_quant.data.rest import HttpJsonClient
 
 
-DATASET_SCHEMA_VERSION = "advisor-validation-dataset-v1"
+DATASET_SCHEMA_VERSION = "advisor-validation-dataset-v2"
 _ONE_HOUR = timedelta(hours=1)
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+# Frozen exchange-wide maintenance intervals verified against Binance public
+# REST history and the BTCUSDT/ETHUSDT official monthly archives. End is
+# exclusive. No synthetic candle is created for any excluded hour.
+_BINANCE_MAINTENANCE_INTERVALS = (
+    ("2019-03-12T02:00:00+00:00", "2019-03-12T08:00:00+00:00"),
+    ("2019-05-15T03:00:00+00:00", "2019-05-15T13:00:00+00:00"),
+    ("2019-08-15T02:00:00+00:00", "2019-08-15T10:00:00+00:00"),
+    ("2019-11-13T02:00:00+00:00", "2019-11-13T04:00:00+00:00"),
+    ("2019-11-25T02:00:00+00:00", "2019-11-25T04:00:00+00:00"),
+    ("2020-02-09T02:00:00+00:00", "2020-02-09T03:00:00+00:00"),
+    ("2020-02-19T12:00:00+00:00", "2020-02-19T17:00:00+00:00"),
+    ("2020-03-04T10:00:00+00:00", "2020-03-04T11:00:00+00:00"),
+    ("2020-04-25T02:00:00+00:00", "2020-04-25T04:00:00+00:00"),
+    ("2020-06-28T02:00:00+00:00", "2020-06-28T05:00:00+00:00"),
+    ("2020-11-30T06:00:00+00:00", "2020-11-30T07:00:00+00:00"),
+    ("2020-12-21T14:00:00+00:00", "2020-12-21T18:00:00+00:00"),
+    ("2020-12-25T02:00:00+00:00", "2020-12-25T03:00:00+00:00"),
+    ("2021-02-11T04:00:00+00:00", "2021-02-11T05:00:00+00:00"),
+    ("2021-03-06T02:00:00+00:00", "2021-03-06T03:00:00+00:00"),
+    ("2021-04-20T02:00:00+00:00", "2021-04-20T04:00:00+00:00"),
+    ("2021-04-25T05:00:00+00:00", "2021-04-25T08:00:00+00:00"),
+    ("2021-08-13T02:00:00+00:00", "2021-08-13T06:00:00+00:00"),
+    ("2021-09-29T07:00:00+00:00", "2021-09-29T09:00:00+00:00"),
+    ("2023-03-24T13:00:00+00:00", "2023-03-24T14:00:00+00:00"),
+)
+BINANCE_MAINTENANCE_EXCLUSIONS = tuple(
+    start + index * _ONE_HOUR
+    for start_text, end_text in _BINANCE_MAINTENANCE_INTERVALS
+    for start, end in (
+        (datetime.fromisoformat(start_text), datetime.fromisoformat(end_text)),
+    )
+    for index in range(int((end - start) / _ONE_HOUR))
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +79,7 @@ class PartitionManifest:
     duplicate_count: int
     conflict_count: int
     invalid_row_count: int
+    maintenance_exclusions: tuple[datetime, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +93,7 @@ class DatasetManifest:
     scored_start: datetime
     cutoff: datetime
     partitions: tuple[PartitionManifest, ...]
+    maintenance_exclusions: tuple[datetime, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +105,7 @@ class DatasetCandidate:
     scored_start: datetime
     cutoff: datetime
     bars_by_symbol: Mapping[str, Sequence[KlineData]]
+    maintenance_exclusions: tuple[datetime, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +250,22 @@ class HistoricalDatasetFetcher:
                 scored_start=scored_start,
                 cutoff=cutoff,
             )
+        missing_by_symbol = {
+            symbol: _missing_hours(rows, scored_start, cutoff)
+            for symbol, rows in bars_by_symbol.items()
+        }
+        unique_missing = {
+            frozenset(missing) for missing in missing_by_symbol.values()
+        }
+        if len(unique_missing) != 1:
+            raise ValidationError(DataFailureCode.MISSING_BAR)
+        maintenance_exclusions = tuple(
+            sorted(next(iter(unique_missing), frozenset()))
+        )
+        if not set(maintenance_exclusions).issubset(
+            BINANCE_MAINTENANCE_EXCLUSIONS
+        ):
+            raise ValidationError(DataFailureCode.MISSING_BAR)
         return self.store.promote(
             DatasetCandidate(
                 source="BINANCE_DATA",
@@ -220,6 +273,7 @@ class HistoricalDatasetFetcher:
                 scored_start=scored_start,
                 cutoff=cutoff,
                 bars_by_symbol=bars_by_symbol,
+                maintenance_exclusions=maintenance_exclusions,
             )
         )
 
@@ -322,6 +376,7 @@ class DatasetStore:
             scored_start=candidate.scored_start,
             cutoff=candidate.cutoff,
             partitions=tuple(item.manifest for item in prepared),
+            maintenance_exclusions=tuple(candidate.maintenance_exclusions),
         )
 
         self.root.mkdir(parents=True, exist_ok=True)
@@ -430,7 +485,16 @@ class DatasetStore:
                 source=manifest.source,
                 scored_start=manifest.scored_start,
                 cutoff=manifest.cutoff,
+                maintenance_exclusions=manifest.maintenance_exclusions,
             )
+            partition_exclusions = {
+                instant
+                for partition in manifest.partitions
+                if partition.symbol == symbol
+                for instant in partition.maintenance_exclusions
+            }
+            if partition_exclusions != set(manifest.maintenance_exclusions):
+                raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
         return HistoricalDataset(path, manifest)
 
 
@@ -442,6 +506,12 @@ def _prepare_candidate(candidate: DatasetCandidate) -> tuple[_PreparedPartition,
         raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
     if set(candidate.bars_by_symbol) != set(STRATEGY_SYMBOLS):
         raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    exclusions = _validated_maintenance_exclusions(
+        candidate.source,
+        candidate.maintenance_exclusions,
+        candidate.scored_start,
+        candidate.cutoff,
+    )
 
     prepared: list[_PreparedPartition] = []
     for symbol in STRATEGY_SYMBOLS:
@@ -452,11 +522,15 @@ def _prepare_candidate(candidate: DatasetCandidate) -> tuple[_PreparedPartition,
             source=candidate.source,
             scored_start=candidate.scored_start,
             cutoff=candidate.cutoff,
+            maintenance_exclusions=exclusions,
         )
         by_year: dict[int, list[KlineData]] = {}
         for row in rows:
             by_year.setdefault(row.timestamp.year, []).append(row)
         for year, yearly_rows in sorted(by_year.items()):
+            yearly_exclusions = tuple(
+                instant for instant in exclusions if instant.year == year
+            )
             content = b"".join(_canonical_row(row) + b"\n" for row in yearly_rows)
             path = f"{symbol.replace('/', '')}-1h-{year}.jsonl"
             manifest = PartitionManifest(
@@ -467,10 +541,11 @@ def _prepare_candidate(candidate: DatasetCandidate) -> tuple[_PreparedPartition,
                 last_open=yearly_rows[-1].timestamp,
                 row_count=len(yearly_rows),
                 sha256=hashlib.sha256(content).hexdigest(),
-                gap_count=0,
+                gap_count=len(yearly_exclusions),
                 duplicate_count=0,
                 conflict_count=0,
                 invalid_row_count=0,
+                maintenance_exclusions=yearly_exclusions,
             )
             prepared.append(_PreparedPartition(manifest, content))
     return tuple(sorted(prepared, key=lambda item: item.manifest.path))
@@ -525,6 +600,7 @@ def _validate_symbol_rows(
     source: str,
     scored_start: datetime,
     cutoff: datetime,
+    maintenance_exclusions: Sequence[datetime] = (),
 ) -> None:
     if not rows:
         raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
@@ -540,9 +616,9 @@ def _validate_symbol_rows(
             raise ValidationError(code, {"symbol": symbol})
         _validate_row(row, symbol=symbol, source=source)
         seen[row.timestamp] = row
-    if rows[0].timestamp != scored_start or rows[-1].timestamp + _ONE_HOUR != cutoff:
-        raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
-    if any(later.timestamp - earlier.timestamp != _ONE_HOUR for earlier, later in zip(rows, rows[1:])):
+    if _missing_hours(rows, scored_start, cutoff) != set(
+        maintenance_exclusions
+    ):
         raise ValidationError(DataFailureCode.MISSING_BAR, {"symbol": symbol})
 
 
@@ -570,6 +646,11 @@ def _validate_partition_rows(
     rows: Sequence[KlineData],
     manifest: PartitionManifest,
 ) -> None:
+    observed_exclusions = _missing_hours(
+        rows,
+        rows[0].timestamp if rows else manifest.first_open,
+        (rows[-1].timestamp + _ONE_HOUR) if rows else manifest.last_open,
+    )
     if (
         len(rows) != manifest.row_count
         or not rows
@@ -578,7 +659,8 @@ def _validate_partition_rows(
         or any(row.symbol != manifest.symbol for row in rows)
         or any(row.interval != manifest.interval for row in rows)
         or any(row.timestamp.year != rows[0].timestamp.year for row in rows)
-        or any(later.timestamp - earlier.timestamp != _ONE_HOUR for earlier, later in zip(rows, rows[1:]))
+        or manifest.gap_count != len(manifest.maintenance_exclusions)
+        or observed_exclusions != set(manifest.maintenance_exclusions)
     ):
         raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
 
@@ -630,7 +712,14 @@ def _dataset_id(
         "scored_start": scored_start.isoformat(),
         "cutoff": cutoff.isoformat(),
         "partitions": [
-            {"path": item.path, "sha256": item.sha256}
+            {
+                "path": item.path,
+                "sha256": item.sha256,
+                "maintenance_exclusions": [
+                    instant.isoformat()
+                    for instant in item.maintenance_exclusions
+                ],
+            }
             for item in sorted(partitions, key=lambda item: item.path)
         ],
     }
@@ -645,6 +734,9 @@ def _manifest_to_dict(manifest: DatasetManifest) -> dict[str, Any]:
         "retrieved_at": manifest.retrieved_at.isoformat(),
         "scored_start": manifest.scored_start.isoformat(),
         "cutoff": manifest.cutoff.isoformat(),
+        "maintenance_exclusions": [
+            instant.isoformat() for instant in manifest.maintenance_exclusions
+        ],
         "partitions": [
             {
                 "path": item.path,
@@ -658,6 +750,10 @@ def _manifest_to_dict(manifest: DatasetManifest) -> dict[str, Any]:
                 "duplicate_count": item.duplicate_count,
                 "conflict_count": item.conflict_count,
                 "invalid_row_count": item.invalid_row_count,
+                "maintenance_exclusions": [
+                    instant.isoformat()
+                    for instant in item.maintenance_exclusions
+                ],
             }
             for item in manifest.partitions
         ],
@@ -683,6 +779,10 @@ def _manifest_from_dict(payload: object) -> DatasetManifest:
             duplicate_count=int(item["duplicate_count"]),
             conflict_count=int(item["conflict_count"]),
             invalid_row_count=int(item["invalid_row_count"]),
+            maintenance_exclusions=tuple(
+                _parse_utc(str(value))
+                for value in item.get("maintenance_exclusions", [])
+            ),
         )
         for item in partitions_payload
     )
@@ -694,7 +794,45 @@ def _manifest_from_dict(payload: object) -> DatasetManifest:
         scored_start=_parse_utc(str(payload["scored_start"])),
         cutoff=_parse_utc(str(payload["cutoff"])),
         partitions=partitions,
+        maintenance_exclusions=tuple(
+            _parse_utc(str(value))
+            for value in payload.get("maintenance_exclusions", [])
+        ),
     )
+
+
+def _missing_hours(
+    rows: Sequence[KlineData],
+    start: datetime,
+    cutoff: datetime,
+) -> set[datetime]:
+    actual = {row.timestamp for row in rows}
+    count = int((cutoff - start) / _ONE_HOUR)
+    expected = {start + index * _ONE_HOUR for index in range(count)}
+    if actual - expected:
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    return expected - actual
+
+
+def _validated_maintenance_exclusions(
+    source: str,
+    exclusions: Sequence[datetime],
+    start: datetime,
+    cutoff: datetime,
+) -> tuple[datetime, ...]:
+    normalized = tuple(sorted(exclusions))
+    if len(normalized) != len(set(normalized)):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    for instant in normalized:
+        _require_utc(instant)
+    if any(not start <= instant < cutoff for instant in normalized):
+        raise ValidationError(DataFailureCode.MANIFEST_MISMATCH)
+    if normalized and (
+        source != "BINANCE_DATA"
+        or not set(normalized).issubset(BINANCE_MAINTENANCE_EXCLUSIONS)
+    ):
+        raise ValidationError(DataFailureCode.MISSING_BAR)
+    return normalized
 
 
 def _parse_utc(value: str) -> datetime:
