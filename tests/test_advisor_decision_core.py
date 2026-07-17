@@ -12,6 +12,7 @@ from crypto_quant.advisor.decision_core import (
     AdvisorDecisionCore,
     DecisionPortfolioState,
 )
+from crypto_quant.advisor.decision_diagnostics import AdvisorDecisionResult
 from crypto_quant.advisor.market_state import (
     MarketState,
     MarketStateResult,
@@ -175,3 +176,53 @@ def test_decision_core_never_increases_risk_when_quality_is_degraded() -> None:
         portfolio.current_positions["BTC/USDT"]
     )
 
+
+def test_generate_with_diagnostics_preserves_exact_advice() -> None:
+    config = load_agent_config("config/agent.yaml")
+    core = AdvisorDecisionCore(config)
+    kwargs = {
+        "market_states": _market_states(),
+        "batch": _batch(),
+        "portfolio": _portfolio_state(),
+        "correlation": None,
+        "now": NOW,
+        "recent_pnls": (),
+    }
+
+    result = core.generate_with_diagnostics(**kwargs)
+
+    assert isinstance(result, AdvisorDecisionResult)
+    assert result.advice == core.generate(**kwargs)
+    assert set(result.symbols) == set(config.strategy_symbols)
+    for symbol, diagnostic in result.symbols.items():
+        assert diagnostic.symbol == symbol
+        assert diagnostic.approved_target == result.advice.symbol_advices[
+            symbol
+        ].target_position_pct
+        assert diagnostic.reason == result.advice.symbol_advices[symbol].reason
+
+
+def test_decision_diagnostics_are_structured_not_reason_parsing() -> None:
+    config = load_agent_config("config/agent.yaml")
+
+    result = AdvisorDecisionCore(config).generate_with_diagnostics(
+        market_states=_market_states(),
+        batch=_batch(),
+        portfolio=_portfolio_state(),
+        correlation=Decimal("0.99"),
+        now=NOW,
+        recent_pnls=(),
+    )
+
+    assert all(
+        isinstance(item.correlation_veto, bool)
+        for item in result.symbols.values()
+    )
+    assert all(
+        isinstance(item.risk_breaker, bool)
+        for item in result.symbols.values()
+    )
+    assert all(
+        isinstance(item.portfolio_cap_applied, bool)
+        for item in result.symbols.values()
+    )

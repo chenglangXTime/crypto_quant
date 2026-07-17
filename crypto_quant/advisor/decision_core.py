@@ -9,6 +9,10 @@ from typing import Mapping, Sequence
 
 from crypto_quant.advisor.config import AgentConfig
 from crypto_quant.advisor.data_quality import MarketSeries, QualityStatus
+from crypto_quant.advisor.decision_diagnostics import (
+    AdvisorDecisionResult,
+    SymbolDecisionDiagnostics,
+)
 from crypto_quant.advisor.market_state import MultiSymbolState
 from crypto_quant.advisor.risk_policy import RiskContext, RiskPolicy
 from crypto_quant.advisor.signal_fusion import (
@@ -55,7 +59,29 @@ class AdvisorDecisionCore:
         recent_pnls: Sequence[Decimal],
     ) -> PortfolioAdvice:
         """Return structured advice using only supplied deterministic inputs."""
-        symbol_advices: dict[str, TradingAdvice] = {}
+        return self.generate_with_diagnostics(
+            market_states=market_states,
+            batch=batch,
+            portfolio=portfolio,
+            correlation=correlation,
+            now=now,
+            recent_pnls=recent_pnls,
+        ).advice
+
+    def generate_with_diagnostics(
+        self,
+        *,
+        market_states: MultiSymbolState,
+        batch: Mapping[str, Mapping[str, MarketSeries]],
+        portfolio: DecisionPortfolioState,
+        correlation: Decimal | None,
+        now: datetime,
+        recent_pnls: Sequence[Decimal],
+    ) -> AdvisorDecisionResult:
+        """Return advice and structured facts from one shared decision path."""
+        candidates: dict[str, TradingAdvice] = {}
+        risk_advices: dict[str, TradingAdvice] = {}
+        contexts: dict[str, RiskContext] = {}
         for symbol, state in market_states.states.items():
             series_by_interval = batch[symbol]
             series = [series_by_interval[key] for key in ("1h", "4h", "1d")]
@@ -69,27 +95,28 @@ class AdvisorDecisionCore:
                 list(series_by_interval["1d"].bars),
                 list(recent_pnls),
             )
-            symbol_advices[symbol] = self.risk_policy.apply(
-                candidate,
-                RiskContext(
-                    current_position_pct=current_pct,
-                    total_crypto_pct=portfolio.crypto_ratio,
-                    daily_drawdown_pct=portfolio.daily_drawdown_pct,
-                    max_drawdown_pct=portfolio.max_drawdown_pct,
-                    data_status=(
-                        self.combined_quality_status(series)
-                        if portfolio.valuation_available
-                        else QualityStatus.CONFLICTED
-                    ),
-                    max_pair_correlation=correlation,
+            context = RiskContext(
+                current_position_pct=current_pct,
+                total_crypto_pct=portfolio.crypto_ratio,
+                daily_drawdown_pct=portfolio.daily_drawdown_pct,
+                max_drawdown_pct=portfolio.max_drawdown_pct,
+                data_status=(
+                    self.combined_quality_status(series)
+                    if portfolio.valuation_available
+                    else QualityStatus.CONFLICTED
                 ),
+                max_pair_correlation=correlation,
             )
+            candidates[symbol] = candidate
+            contexts[symbol] = context
+            risk_advices[symbol] = self.risk_policy.apply(candidate, context)
 
-        symbol_advices = self.clamp_portfolio_targets(
-            symbol_advices,
+        clamped_advices = self.clamp_portfolio_targets(
+            risk_advices,
             portfolio.current_positions,
             portfolio.valuation_only_ratio,
         )
+        symbol_advices = clamped_advices
         if not portfolio.valuation_available:
             symbol_advices = {
                 symbol: (
@@ -124,7 +151,7 @@ class AdvisorDecisionCore:
         else:
             overall = "观望型"
 
-        return PortfolioAdvice(
+        advice = PortfolioAdvice(
             timestamp=now,
             symbol_advices=symbol_advices,
             overall_action=overall,
@@ -137,6 +164,49 @@ class AdvisorDecisionCore:
             next_check_time=now
             + timedelta(hours=self.config.schedule.event_check_interval_hours),
         )
+        diagnostics: dict[str, SymbolDecisionDiagnostics] = {}
+        for symbol, final_item in symbol_advices.items():
+            context = contexts[symbol]
+            candidate = candidates[symbol]
+            risk_item = risk_advices[symbol]
+            data_veto = context.data_status is not QualityStatus.GOOD
+            risk_breaker = (
+                not data_veto
+                and (
+                    context.daily_drawdown_pct
+                    >= self.config.risk.max_daily_drawdown_pct
+                    or context.max_drawdown_pct
+                    >= self.config.risk.max_total_drawdown_pct
+                )
+            )
+            correlation_veto = (
+                not data_veto
+                and not risk_breaker
+                and context.max_pair_correlation is not None
+                and context.max_pair_correlation
+                > self.config.risk.max_return_correlation
+                and candidate.target_position_pct
+                > context.current_position_pct
+            )
+            diagnostics[symbol] = SymbolDecisionDiagnostics(
+                symbol=symbol,
+                market_state=market_states.states[symbol].state.value,
+                action=final_item.action,
+                allocation_before=portfolio.current_positions[symbol],
+                candidate_target=candidate.target_position_pct,
+                risk_target=risk_item.target_position_pct,
+                approved_target=final_item.target_position_pct,
+                data_veto=data_veto,
+                valuation_veto=not portfolio.valuation_available,
+                risk_breaker=risk_breaker,
+                correlation_veto=correlation_veto,
+                portfolio_cap_applied=(
+                    clamped_advices[symbol].target_position_pct
+                    != risk_item.target_position_pct
+                ),
+                reason=final_item.reason,
+            )
+        return AdvisorDecisionResult(advice=advice, symbols=diagnostics)
 
     def clamp_portfolio_targets(
         self,
