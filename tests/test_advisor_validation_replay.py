@@ -10,6 +10,7 @@ import pytest
 from crypto_quant.advisor.config import load_agent_config
 from crypto_quant.advisor.decision_core import AdvisorDecisionCore
 from crypto_quant.advisor_validation.contracts import COST_SCENARIOS, ValidationVerdict
+from crypto_quant.advisor_validation.diagnostic_trace import ReplayTraceCollector
 from crypto_quant.advisor_validation.errors import DataFailureCode, ValidationError
 from crypto_quant.advisor_validation.history_data import (
     BINANCE_MAINTENANCE_EXCLUSIONS,
@@ -83,7 +84,7 @@ def test_replay_is_deterministic_and_uses_shared_decision_core(
 ) -> None:
     dataset = _dataset(tmp_path)
     config = load_agent_config("config/agent.yaml")
-    original = AdvisorDecisionCore.generate
+    original = AdvisorDecisionCore.generate_with_diagnostics
     calls = 0
     targets_seen: list[dict[str, Decimal]] = []
     diagnostics: list[object] = []
@@ -91,7 +92,8 @@ def test_replay_is_deterministic_and_uses_shared_decision_core(
     def spy(self, **kwargs):
         nonlocal calls
         calls += 1
-        advice = original(self, **kwargs)
+        result = original(self, **kwargs)
+        advice = result.advice
         targets_seen.append(
             {symbol: item.target_position_pct for symbol, item in advice.symbol_advices.items()}
         )
@@ -105,9 +107,9 @@ def test_replay_is_deterministic_and_uses_shared_decision_core(
                 {symbol: item.reason for symbol, item in advice.symbol_advices.items()},
             )
         )
-        return advice
+        return result
 
-    monkeypatch.setattr(AdvisorDecisionCore, "generate", spy)
+    monkeypatch.setattr(AdvisorDecisionCore, "generate_with_diagnostics", spy)
     first = ValidationReplay(config, dataset).run()
     second = ValidationReplay(config, dataset).run()
 
@@ -126,6 +128,30 @@ def test_replay_is_deterministic_and_uses_shared_decision_core(
         "2024-H2",
     ]
     assert calls > 0
+
+
+def test_optional_trace_collection_does_not_change_canonical_replay(
+    tmp_path: Path,
+) -> None:
+    dataset = _dataset(tmp_path)
+    config = load_agent_config("config/agent.yaml")
+    baseline = ValidationReplay(config, dataset).run()
+    collector = ReplayTraceCollector()
+
+    traced = ValidationReplay(
+        config,
+        dataset,
+        trace_collector=collector,
+    ).run()
+
+    assert traced.to_canonical_json() == baseline.to_canonical_json()
+    assert collector.records
+    assert {item.symbol for item in collector.records} == {
+        "BTC/USDT",
+        "ETH/USDT",
+    }
+    assert all(item.reason for item in collector.records)
+    assert all(item.replay_label for item in collector.records)
 
 
 def test_replay_module_does_not_rebuild_decision_policy() -> None:

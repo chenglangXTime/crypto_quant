@@ -53,6 +53,10 @@ from crypto_quant.advisor_validation.contracts import (
     assert_frozen_config,
     normalized_config_hash,
 )
+from crypto_quant.advisor_validation.diagnostic_trace import (
+    DecisionTrace,
+    ReplayTraceCollector,
+)
 from crypto_quant.advisor_validation.errors import DataFailureCode, ValidationError
 from crypto_quant.advisor_validation.history_data import DatasetStore, HistoricalDataset
 from crypto_quant.advisor_validation.simulation import (
@@ -176,10 +180,17 @@ class _CausalSeries:
 class ValidationReplay:
     """Run frozen advisor rules against an immutable public-history dataset."""
 
-    def __init__(self, config: AgentConfig, dataset: HistoricalDataset) -> None:
+    def __init__(
+        self,
+        config: AgentConfig,
+        dataset: HistoricalDataset,
+        *,
+        trace_collector: ReplayTraceCollector | None = None,
+    ) -> None:
         self.config = config
         self.dataset = dataset
         self.config_hash = normalized_config_hash(config)
+        self.trace_collector = trace_collector
 
     def run(self) -> ValidationReplayResult:
         """Run all scenarios, benchmarks, windows, gates, and integrity checks."""
@@ -335,7 +346,7 @@ class ValidationReplay:
                 daily_sample=instant.astimezone(_SHANGHAI).hour == 8,
             )
             snapshot = portfolio.risk_snapshot
-            advice = core.generate(
+            decision_result = core.generate_with_diagnostics(
                 market_states=market_states,
                 batch=batch,
                 portfolio=DecisionPortfolioState(
@@ -358,8 +369,35 @@ class ValidationReplay:
                     hours=self.config.signal_fusion.cooldown_after_loss_bars,
                 ),
             )
+            advice = decision_result.advice
+            advice_run_id = self._advice_id(scenario.name, label, instant)
+            if self.trace_collector is not None:
+                for symbol, diagnostic in decision_result.symbols.items():
+                    self.trace_collector.record(
+                        DecisionTrace(
+                            replay_label=label,
+                            scenario=scenario.name,
+                            advice_run_id=advice_run_id,
+                            decision_time=instant,
+                            symbol=symbol,
+                            market_state=diagnostic.market_state,
+                            action=diagnostic.action.value,
+                            allocation_before=diagnostic.allocation_before,
+                            candidate_target=diagnostic.candidate_target,
+                            risk_target=diagnostic.risk_target,
+                            approved_target=diagnostic.approved_target,
+                            data_veto=diagnostic.data_veto,
+                            valuation_veto=diagnostic.valuation_veto,
+                            risk_breaker=diagnostic.risk_breaker,
+                            correlation_veto=diagnostic.correlation_veto,
+                            portfolio_cap_applied=(
+                                diagnostic.portfolio_cap_applied
+                            ),
+                            reason=diagnostic.reason,
+                        )
+                    )
             decision = AllocationDecision(
-                advice_run_id=self._advice_id(scenario.name, label, instant),
+                advice_run_id=advice_run_id,
                 decision_time=instant,
                 targets={
                     symbol: item.target_position_pct
