@@ -6,9 +6,16 @@ import argparse
 import json
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from crypto_quant.advisor.config import AgentConfig
+from crypto_quant.advisor_validation.diagnostic_report import (
+    DiagnosticReportError,
+    DiagnosticReportWriter,
+)
+from crypto_quant.advisor_validation.diagnostic_runner import (
+    run_diagnostic,
+)
 from crypto_quant.advisor_validation.errors import ValidationError
 from crypto_quant.advisor_validation.history_data import (
     BinanceHistoricalKlineSource,
@@ -27,13 +34,23 @@ def validation_dataset_root(state_dir: Path) -> Path:
 async def run_validate(
     args: argparse.Namespace,
     *,
-    config: AgentConfig,
+    config: AgentConfig | None,
     state_dir: Path,
 ) -> dict[str, Any]:
     """Dispatch validation before any live-agent object is constructed."""
     try:
         if args.validate_command == "show":
-            payload = ValidationReportWriter(state_dir).read(args.reference)
+            payload = cast(
+                dict[str, Any],
+                ValidationReportWriter(state_dir).read(args.reference),
+            )
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return payload
+        if args.validate_command == "diagnose-show":
+            payload = cast(
+                dict[str, Any],
+                DiagnosticReportWriter(state_dir).read(args.reference),
+            )
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
             return payload
 
@@ -54,6 +71,8 @@ async def run_validate(
             return payload
 
         if args.validate_command == "run":
+            if config is None:
+                raise ReportError("VALIDATION_CONFIG_REQUIRED")
             dataset = store.resolve(args.dataset)
             result = ValidationReplay(config, dataset).run()
             artifacts = ValidationReportWriter(state_dir).write(result)
@@ -68,6 +87,16 @@ async def run_validate(
             }
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
             return payload
+        if args.validate_command == "diagnose":
+            if config is None:
+                raise ReportError("VALIDATION_CONFIG_REQUIRED")
+            payload = run_diagnostic(
+                config=config,
+                state_dir=state_dir,
+                run_reference=args.run,
+            )
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return payload
         raise ReportError("VALIDATION_UNKNOWN_COMMAND")
     except ValidationError as exc:
         payload = {
@@ -76,6 +105,12 @@ async def run_validate(
             **exc.to_public_dict(),
         }
     except ReportError as exc:
+        payload = {
+            "status": "error",
+            "verdict": "INVALID_DATA",
+            **exc.to_public_dict(),
+        }
+    except DiagnosticReportError as exc:
         payload = {
             "status": "error",
             "verdict": "INVALID_DATA",

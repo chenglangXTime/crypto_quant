@@ -147,12 +147,18 @@ order. Run only these approved commands:
 .venv/bin/python main_agent.py validate fetch --from 2019-01-01 --to latest
 .venv/bin/python main_agent.py validate run --dataset latest
 .venv/bin/python main_agent.py validate show latest
+/Users/xuchenglang1/Documents/BIBI/.venv/bin/python main_agent.py validate diagnose --run latest
+/Users/xuchenglang1/Documents/BIBI/.venv/bin/python main_agent.py validate diagnose-show latest
 ```
 
 Immutable datasets are cached under `state/advisor-validation/datasets/` and
 canonical JSON/Markdown evidence is written under
 `state/advisor-validation/runs/`. The first fetch can download more than seven
 years of hourly BTC and ETH history, so allow for network time and disk space.
+Retrospective failure-attribution reports are written only under
+`state/advisor-validation/diagnostics/`. Their fixed-horizon markouts and
+excursions are hindsight-only evidence; diagnostics never recommend parameter
+values or change the frozen advisor behavior.
 
 `PASS` means all six frozen acceptance gates passed; `FAIL` is a valid completed
 run with one or more failed gates; `INVALID_DATA` means integrity, causality, or

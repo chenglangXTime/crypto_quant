@@ -52,9 +52,9 @@ def test_validation_package_does_not_name_protected_live_state() -> None:
         "advisor_nav_history.json",
         "advisor-alert-state.json",
         "advisor-notifications.jsonl",
+        "advisor-runs.jsonl",
     }
 
     literals = _string_literals_under(PACKAGE_ROOT)
 
     assert protected.isdisjoint(literals)
-

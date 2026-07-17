@@ -230,6 +230,16 @@ def build_parser() -> argparse.ArgumentParser:
         "show", help="Show one existing local validation report"
     )
     show_validation.add_argument("reference")
+    diagnose_validation = validation_sub.add_parser(
+        "diagnose",
+        help="Attribute a completed frozen advisor validation run",
+    )
+    diagnose_validation.add_argument("--run", required=True)
+    show_diagnostic = validation_sub.add_parser(
+        "diagnose-show",
+        help="Show one existing local diagnostic report",
+    )
+    show_diagnostic.add_argument("reference")
 
     return parser
 
@@ -417,8 +427,18 @@ async def main_async(argv: Sequence[str] | None = None) -> dict[str, Any]:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    config: AgentConfig = load_agent_config(args.config)
     state_dir = Path(args.state_dir)
+    if (
+        args.command == "validate"
+        and args.validate_command in {"show", "diagnose-show"}
+    ):
+        return await run_validate(
+            args,
+            config=None,
+            state_dir=state_dir,
+        )
+
+    config: AgentConfig = load_agent_config(args.config)
     if args.command == "validate":
         return await run_validate(args, config=config, state_dir=state_dir)
 

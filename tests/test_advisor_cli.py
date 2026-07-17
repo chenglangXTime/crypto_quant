@@ -19,6 +19,8 @@ from main_agent import brief_to_dict, build_parser, run_brief, run_position
         (["validate", "fetch", "--from", "2019-01-01", "--to", "latest"], "fetch"),
         (["validate", "run", "--dataset", "latest"], "run"),
         (["validate", "show", "latest"], "show"),
+        (["validate", "diagnose", "--run", "latest"], "diagnose"),
+        (["validate", "diagnose-show", "latest"], "diagnose-show"),
     ],
 )
 def test_validate_cli_parses_approved_commands(
@@ -70,6 +72,64 @@ def test_validate_show_does_not_construct_live_or_replay_components(
     assert result["verdict"] in {"PASS", "FAIL", "INVALID_DATA"}
 
 
+def test_diagnose_show_does_not_construct_replay_dataset_or_network(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import crypto_quant.advisor_validation.diagnostic_runner as diagnostic_runner
+
+    payload = {
+        "schema_version": "advisor-diagnostic-report-v1",
+        "diagnostic_id": "a" * 64,
+        "status": "completed",
+    }
+    monkeypatch.setattr(
+        main_agent,
+        "load_agent_config",
+        lambda *args, **kwargs: pytest.fail("show must not load config"),
+    )
+    monkeypatch.setattr(
+        main_agent,
+        "InvestmentAdvisorAgent",
+        lambda *args, **kwargs: pytest.fail(
+            "live agent must not be constructed"
+        ),
+    )
+    monkeypatch.setattr(
+        diagnostic_runner.DiagnosticReportWriter,
+        "read",
+        lambda self, reference: payload,
+    )
+    monkeypatch.setattr(
+        diagnostic_runner,
+        "ValidationReplay",
+        lambda *args, **kwargs: pytest.fail(
+            "show must not construct replay"
+        ),
+    )
+    monkeypatch.setattr(
+        diagnostic_runner,
+        "DatasetStore",
+        lambda *args, **kwargs: pytest.fail(
+            "show must not resolve datasets"
+        ),
+    )
+
+    result = asyncio.run(
+        main_agent.main_async(
+            [
+                "--state-dir",
+                str(tmp_path),
+                "validate",
+                "diagnose-show",
+                "latest",
+            ]
+        )
+    )
+
+    assert result["schema_version"] == "advisor-diagnostic-report-v1"
+
+
 @pytest.mark.parametrize("validate_command", ["fetch", "run"])
 def test_validation_commands_do_not_mutate_live_state(
     tmp_path: Path,
@@ -82,6 +142,7 @@ def test_validation_commands_do_not_mutate_live_state(
         "advisor_portfolio.json",
         "advisor_nav_history.json",
         "advisor-alert-state.json",
+        "advisor-notifications.jsonl",
         "advisor-runs.jsonl",
     )
     before: dict[str, tuple[str, int]] = {}
