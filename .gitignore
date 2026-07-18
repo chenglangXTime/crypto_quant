@@ -7,8 +7,13 @@ __pycache__/
 .coverage
 htmlcov/
 .venv/
+.env
+.env.*
+!.env.example
 logs/
 state/
+reports/
+datasets/historical/
 dist/
 build/
 *.egg-info/
