@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence, cast
+from typing import Any, Mapping, Sequence
 
 from crypto_quant.advisor.config import AgentConfig
 from crypto_quant.advisor_validation.contracts import (
@@ -150,10 +150,10 @@ def show_diagnostic(
     reference: str,
 ) -> dict[str, object]:
     """Resolve an existing report without config, data, replay, or network."""
-    return cast(
-        dict[str, object],
-        DiagnosticReportWriter(state_dir).read(reference),
-    )
+    payload: dict[str, object] = DiagnosticReportWriter(
+        state_dir
+    ).read(reference)
+    return payload
 
 
 def _all_episodes(
@@ -202,16 +202,16 @@ def _population_episodes(
     bars_by_symbol: Mapping[str, Sequence[KlineData]],
     replay_end: datetime,
 ) -> tuple[EpisodeEvidence, ...]:
-    episodes = cast(
-        tuple[EpisodeEvidence, ...],
-        build_holding_episodes(
-            replay_label=label,
-            scenario=scenario_name,
-            fills=scenario.fills,
-            traces=traces,
-            bars_by_symbol=bars_by_symbol,
-            replay_end=replay_end,
-        ),
+    episodes: tuple[
+        EpisodeEvidence,
+        ...,
+    ] = build_holding_episodes(
+        replay_label=label,
+        scenario=scenario_name,
+        fills=scenario.fills,
+        traces=traces,
+        bars_by_symbol=bars_by_symbol,
+        replay_end=replay_end,
     )
     if sum(item.fill_count for item in episodes) != len(
         scenario.fills

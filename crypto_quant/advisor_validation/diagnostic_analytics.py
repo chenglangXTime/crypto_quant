@@ -516,10 +516,8 @@ def _benchmark_gap(
 def _growth(points: Sequence[NavPoint]) -> Decimal:
     if len(points) < 2 or points[0].nav <= 0:
         raise DiagnosticAnalyticsError("DIAGNOSTIC_BASELINE_MISMATCH")
-    return cast(
-        Decimal,
-        points[-1].nav / points[0].nav - Decimal("1"),
-    )
+    growth: Decimal = points[-1].nav / points[0].nav - Decimal("1")
+    return growth
 
 
 def _average_exposure(points: Sequence[NavPoint]) -> Decimal:

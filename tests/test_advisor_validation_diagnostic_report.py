@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,11 +17,17 @@ from crypto_quant.advisor_validation.diagnostic_analytics import (
     EVIDENCE_FAMILIES,
     EvidenceFamilySummary,
 )
-from crypto_quant.advisor_validation.diagnostic_events import EpisodeEvidence
+from crypto_quant.advisor_validation.diagnostic_events import (
+    DiagnosticFill,
+    EpisodeEvidence,
+    FillMarkout,
+)
 from crypto_quant.advisor_validation.diagnostic_report import (
     DiagnosticReportError,
     DiagnosticReportWriter,
+    decode_episode_evidence,
 )
+from crypto_quant.advisor_validation.simulation import SimulatedFill
 
 
 UTC = timezone.utc
@@ -100,6 +106,38 @@ def _episode() -> EpisodeEvidence:
     )
 
 
+def _diagnostic_fill() -> DiagnosticFill:
+    fill = SimulatedFill(
+        advice_run_id="b" * 64,
+        symbol="BTC/USDT",
+        side="buy",
+        decision_time=START,
+        eligible_fill_time=START + timedelta(hours=1),
+        target_pct=Decimal("0.30"),
+        quantity=Decimal("0.00123456"),
+        reference_price=Decimal("100000.12345678"),
+        fill_price=Decimal("100050.12351851"),
+        executed_notional=Decimal("123.5185802468"),
+        fee=Decimal("0.1235185802468"),
+        slippage_cost=Decimal("0.0617284716"),
+        reason_code="structured-diagnostic-reason-" + "x" * 160,
+    )
+    return DiagnosticFill(
+        fill=fill,
+        markouts=tuple(
+            FillMarkout(
+                hours=hours,
+                status="available",
+                observation_time=fill.eligible_fill_time
+                + timedelta(hours=hours),
+                observation_close=Decimal("99000.12345678"),
+                return_from_reference=Decimal("-0.01"),
+            )
+            for hours in (24, 72, 168)
+        ),
+    )
+
+
 def test_diagnostic_report_is_deterministic_complete_and_parameter_free(
     tmp_path: Path,
 ) -> None:
@@ -124,7 +162,7 @@ def test_diagnostic_report_is_deterministic_complete_and_parameter_free(
     assert payload["baseline_parity"]["matched"] is True
     assert set(payload["evidence_families"]) == set(EVIDENCE_FAMILIES)
     assert payload["limitations"]["markouts"] == "hindsight_only"
-    assert payload["episodes"][0]["symbol"] == "BTC/USDT"
+    assert decode_episode_evidence(payload)[0]["symbol"] == "BTC/USDT"
     assert payload["data_exclusions"] == ["2025-03-01T00:00:00Z"]
     assert first.json_path.stat().st_size < 10 * 1024 * 1024
     assert writer.read(payload["diagnostic_id"]) == payload
@@ -240,7 +278,7 @@ def test_write_failure_preserves_latest_and_removes_temporary_files(
     original_write = diagnostic_report._write_temporary
     calls = 0
 
-    def fail_second(path: Path, content: str) -> None:
+    def fail_second(path: Path, content: str | bytes) -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -266,3 +304,134 @@ def test_write_failure_preserves_latest_and_removes_temporary_files(
     assert captured.value.code == "DIAGNOSTIC_WRITE_FAILED"
     assert original.latest_path.read_bytes() == latest_before
     assert set(writer.diagnostics_dir.iterdir()) == files_before
+
+
+def test_partial_temporary_write_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = DiagnosticReportWriter(tmp_path)
+
+    def create_then_fail(path: Path, content: str | bytes) -> None:
+        path.write_bytes(b"partial")
+        raise OSError("write failed after create")
+
+    monkeypatch.setattr(
+        diagnostic_report,
+        "_write_temporary",
+        create_then_fail,
+    )
+
+    with pytest.raises(DiagnosticReportError) as captured:
+        writer.write(_analysis(), episodes=(_episode(),))
+
+    assert captured.value.code == "DIAGNOSTIC_WRITE_FAILED"
+    assert not tuple(writer.diagnostics_dir.iterdir())
+
+
+def test_large_fill_evidence_is_lossless_and_below_report_limit(
+    tmp_path: Path,
+) -> None:
+    repeated = (_diagnostic_fill(),) * 20_000
+    episode = replace(
+        _episode(),
+        fills=repeated,
+        fill_count=len(repeated),
+    )
+    writer = DiagnosticReportWriter(tmp_path)
+
+    artifacts = writer.write(_analysis(), episodes=(episode,))
+    payload = json.loads(
+        artifacts.json_path.read_text(encoding="utf-8")
+    )
+    decoded = decode_episode_evidence(payload)
+
+    assert artifacts.json_path.stat().st_size < 10 * 1024 * 1024
+    assert payload["episode_evidence"]["encoding"] == (
+        "zlib-base64-canonical-json-v1"
+    )
+    assert len(decoded) == 1
+    assert len(decoded[0]["fills"]) == 20_000
+    assert decoded[0]["fills"][0] == decoded[0]["fills"][-1]
+
+
+def test_episode_decimal_encoding_is_exact_and_compact(
+    tmp_path: Path,
+) -> None:
+    tiny = Decimal("1E-3685")
+    diagnostic = _diagnostic_fill()
+    compact_fill = replace(
+        diagnostic.fill,
+        target_pct=tiny,
+        quantity=tiny,
+        executed_notional=tiny,
+        fee=tiny,
+        slippage_cost=tiny,
+    )
+    episode = replace(
+        _episode(),
+        fills=(replace(diagnostic, fill=compact_fill),),
+    )
+    writer = DiagnosticReportWriter(tmp_path)
+
+    artifacts = writer.write(_analysis(), episodes=(episode,))
+    payload = json.loads(
+        artifacts.json_path.read_text(encoding="utf-8")
+    )
+    decoded = decode_episode_evidence(payload)
+    encoded_target = decoded[0]["fills"][0]["fill"]["target_pct"]
+
+    assert encoded_target == "1E-3685"
+    assert Decimal(encoded_target) == tiny
+    assert payload["episode_evidence"]["uncompressed_bytes"] < 100_000
+
+
+def test_large_episode_evidence_uses_deterministic_verified_chunks(
+    tmp_path: Path,
+) -> None:
+    repeated = (_diagnostic_fill(),) * 200
+    episode = replace(
+        _episode(),
+        fills=repeated,
+        fill_count=len(repeated),
+    )
+    writer = DiagnosticReportWriter(
+        tmp_path,
+        inline_episode_bytes=1,
+    )
+
+    first = writer.write(_analysis(), episodes=(episode,))
+    payload = json.loads(
+        first.json_path.read_text(encoding="utf-8")
+    )
+    first_chunks = {
+        path.name: path.read_bytes()
+        for path in first.episode_paths
+    }
+    second = writer.write(_analysis(), episodes=(episode,))
+
+    assert payload["episode_evidence"]["encoding"] == (
+        "zlib-file-chunks-canonical-json-v1"
+    )
+    assert first.episode_paths
+    assert all(
+        path.stat().st_size < 10 * 1024 * 1024
+        for path in first.episode_paths
+    )
+    assert {
+        path.name: path.read_bytes()
+        for path in second.episode_paths
+    } == first_chunks
+    decoded = decode_episode_evidence(
+        payload,
+        artifact_path=first.json_path,
+    )
+    assert len(decoded[0]["fills"]) == 200
+
+    first.episode_paths[0].write_bytes(b"corrupt")
+    with pytest.raises(DiagnosticReportError) as captured:
+        decode_episode_evidence(
+            payload,
+            artifact_path=first.json_path,
+        )
+    assert captured.value.code == "DIAGNOSTIC_INVALID_ARTIFACT"
